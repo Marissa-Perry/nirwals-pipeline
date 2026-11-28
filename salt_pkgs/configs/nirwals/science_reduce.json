@@ -237,7 +237,7 @@
                 "d. continuum_floor = columns where either frame's sky-bundle continuum fit falls at or below this level [counts/s] are excluded from the ratio"
             ],
             "enable": 1,
-            "continuum_floor": 0.1
+            "continuum_floor": 0.05
         }
     },
 

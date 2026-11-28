@@ -521,11 +521,12 @@ def renormalize_good_pixels(arr, good_count, expected_count, valid):
     return out
 
 # ---------------------------------------------------------------------------- #
-def extract_fibre_optimal(sci, gpm, flt, gain, read_noise, aperture_weight, dark_rate, exptime, apply_flat_response, n_sigma, n_iter, min_frac_use):
+def extract_fibre_optimal(sci, gpm, flt, gain, read_noise, aperture_weight, dark_rate, scatter, exptime, apply_flat_response, n_sigma, n_iter, min_frac_use):
 # ---------------------------------------------------------------------------- #
     '''
     Horne 1986 optimal extraction method.
     Default extraction option.
+    sci is scattered-light subtracted; scatter (the subtracted scattered light) still adds shot noise.
     '''
     # down-weight the flat on the edge rows by how much of each row is really in the fiber
     flt_ap = flt * aperture_weight
@@ -535,8 +536,8 @@ def extract_fibre_optimal(sci, gpm, flt, gain, read_noise, aperture_weight, dark
     # normalised to sum to 1 per column
     P = flt_ap / flt_col_sums
 
-    # variance: source/dark shot noise + read noise
-    V = (np.abs(sci) + dark_rate) / (gain * exptime) + read_noise**2 / (gain * exptime)**2
+    # variance: source/scattered-light/dark shot noise + read noise
+    V = (np.abs(sci) + scatter + dark_rate) / (gain * exptime) + read_noise**2 / (gain * exptime)**2
     # avoid division by zero
     V[V <= 0] = 1.0
     # bad pixels get very high variance
@@ -759,10 +760,11 @@ def plot_flat_fielding(work, id, fibre_type, flt_2D, aperture_weight, flux, vari
     plt.close(fig)
 
 # ---------------------------------------------------------------------------- #
-def extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, traces, gain, read_noise, exptime, work, log):
+def extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain, read_noise, exptime, work, log):
 # ---------------------------------------------------------------------------- #
     '''
     Extract all fibres from the 2D images using the configured method (optimal or boxcar).
+    sci / sci_unmasked are scattered-light subtracted; scatter is the subtracted scattered-light image.
 
     work['extract_method']:
       'optimal' : Horne 1986 inverse-variance weighted extraction (default).
@@ -834,9 +836,10 @@ def extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, traces, gain, read_no
             gpm_2D = gpm[r_min:r_max, :].copy()
             flt_2D = flt[r_min:r_max, :].copy()
             dark_2D = dark_rate[r_min:r_max, :].copy()
+            scatter_2D = scatter[r_min:r_max, :].copy()
 
             # Add fibre flux to extracted fibres dictionary
-            fibres[id], variances[id] = extract_fibre_optimal(sci_2D, gpm_2D, flt_2D, gain, read_noise, aperture_weight, dark_2D, exptime, apply_flat_response, n_sigma, n_iter, min_frac_use)
+            fibres[id], variances[id] = extract_fibre_optimal(sci_2D, gpm_2D, flt_2D, gain, read_noise, aperture_weight, dark_2D, scatter_2D, exptime, apply_flat_response, n_sigma, n_iter, min_frac_use)
 
         # Store good-pixel count for this fibre
         good_pixels[id] = gpmarr

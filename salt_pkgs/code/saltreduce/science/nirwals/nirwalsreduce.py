@@ -604,12 +604,28 @@ def extract_fibres_from_image(hdu, traces, work, log):
     # Set science image
     sci = hdu[SCI].data.copy()
 
-    # saving science image without bad-pixel masking for optimal extraction
-    sci_unmasked = sci.copy()
+    # Set good-pixel mask
     bpm = hdu[BPM].data.copy()
     gpm = np.ones(bpm.shape, dtype=np.float32)
     if work['apply_gpm']:
         gpm[bpm == 1] = 0.
+
+    # Subtract the scattered light (fit to the gaps outside the fibre apertures)
+    scatter = np.zeros(sci.shape, dtype=np.float32)
+    # skip scattered light correction for arcs since they only need line centers
+    if work['exp_type'] != 'arc':
+        scatter, gap = fit_scattered_light(sci, gpm, traces, work)
+        scattered_light_plot(work, sci, gap, scatter)
+        sci -= scatter
+        # Add message to log
+        msg = ' - subtract scattered light: median {0:.3f} counts/s/px'.format(np.median(scatter))
+        log.message(msg, with_header=False)
+        # Add scattered light subtracted header key
+        value = time.asctime(time.localtime())
+        hdu['Primary'].header['SCATSUB'] = (value, 'Scattered light subtracted')
+
+    # saving science image without bad-pixel masking for optimal extraction
+    sci_unmasked = sci.copy()
     # science image with bad-pixel masking
     sci *= gpm
 
@@ -627,6 +643,12 @@ def extract_fibres_from_image(hdu, traces, work, log):
         with fits.open(work['flat']['reference'], mode='readonly') as fltlist:
             # Set flat field image
             flt = fltlist[SCI].data.copy()
+        # Subtract the flat's own scattered light
+        flt_scatter, _ = fit_scattered_light(flt, gpm, traces, work)
+        flt -= flt_scatter
+        # Add message to log
+        msg = ' - subtract scattered light (flat): median {0:.1f} counts/s/px'.format(np.median(flt_scatter))
+        log.message(msg, with_header=False)
         # Set flat field with gpm applied
         flt *= gpm
 
@@ -650,7 +672,7 @@ def extract_fibres_from_image(hdu, traces, work, log):
     exptime = hdu[PRIMARY].header['EXPTIME']
 
     # fiber extraction
-    fibres, good_pixels, variances = extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, traces, gain, read_noise, exptime, work, log)
+    fibres, good_pixels, variances = extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain, read_noise, exptime, work, log)
 
     # Set good pixels and per-pixel variance dictionaries in work dictionary
     work['good_pixels'] = good_pixels
@@ -662,6 +684,150 @@ def extract_fibres_from_image(hdu, traces, work, log):
         dump_extracted_fibres(fibres, work)
 
     return fibres
+
+# ---------------------------------------------------------------------------- #
+def fit_scattered_light(image, gpm, traces, work):
+# ---------------------------------------------------------------------------- #
+    '''
+    Smooth 2D model of the scattered light, fit to the detector pixels outside all fibre apertures
+    (gaps between v-groove blocks and beyond the outermost fibres).
+
+    return: <array> scattered-light image, <array> gap pixel mask
+    '''
+    rows, cols = image.shape
+
+    # Pixels at least 3 px outside every fibre aperture
+    margin = 3
+    covered = np.zeros(image.shape, dtype=bool)
+    col_idx = np.arange(cols)
+    # Loop for fibre traces...
+    for fibre in traces.values():
+        # Skip catalog placeholders without traces
+        if len(fibre['lower_trace']) == 0:
+            continue
+        l_rows = Fit1D([], [], coef=fibre['lower_trace'], **work['trace']['fit'])(work['p'])
+        u_rows = Fit1D([], [], coef=fibre['upper_trace'], **work['trace']['fit'])(work['p'])
+        r_lo = np.floor(l_rows - margin).astype(int)
+        r_hi = np.ceil(u_rows + margin).astype(int)
+        # Flag the aperture (+ margin) rows in every column
+        for k in range(int((r_hi - r_lo).max()) + 1):
+            r = r_lo + k
+            inside = (r <= r_hi) & (r >= 0) & (r < rows)
+            covered[r[inside], col_idx[inside]] = True
+    gap = ~covered & (gpm != 0)
+    # Exclude the 4 reference pixel rows and columns at the detector edges
+    gap[:4], gap[-4:], gap[:, :4], gap[:, -4:] = False, False, False, False
+
+    # Median of the gap pixels in each row, in bins of 32 columns (rows with at least half the bin)
+    bin_w = 32
+    pr, pc, pv = [], [], []
+    for c0 in range(0, cols, bin_w):
+        g = gap[:, c0:c0 + bin_w]
+        use = g.sum(axis=1) >= bin_w // 2
+        if not use.any():
+            continue
+        r = np.flatnonzero(use)
+        v = np.nanmedian(np.where(g[use], image[use, c0:c0 + bin_w], np.nan), axis=1)
+        # One point per gap (contiguous rows), so wide gaps do not outweigh narrow ones
+        gap_id = np.cumsum(np.r_[0, np.diff(r) > 1])
+        for k in np.unique(gap_id):
+            pr.append(r[gap_id == k].mean())
+            pv.append(np.median(v[gap_id == k]))
+            pc.append(c0 + 0.5 * (g.shape[1] - 1))
+    pr, pc, pv = np.array(pr), np.array(pc), np.array(pv)
+
+    # Polynomial surface: order 2 across the slit (rows), 6 along the dispersion (columns)
+    ny, nx = 2, 6
+    y = 2. * pr / (rows - 1) - 1.
+    x = 2. * pc / (cols - 1) - 1.
+    A = np.column_stack([y ** i * x ** j for i in range(ny + 1) for j in range(nx + 1)])
+    use = np.isfinite(pv)
+    # Too few gap points to fit: no scattered light subtracted
+    if use.sum() <= A.shape[1]:
+        return np.zeros(image.shape, dtype=np.float32), gap
+    # Iterative 3-sigma clipping of the binned points
+    for _ in range(3):
+        coef = np.linalg.lstsq(A[use], pv[use], rcond=None)[0]
+        resid = pv - np.dot(A, coef)
+        keep = use & (np.abs(resid) <= 3 * mad_std(resid[use]))
+        if np.array_equal(keep, use):
+            break
+        use = keep
+
+    # Model image: rows x coefficients x columns
+    Y = np.vstack([np.linspace(-1., 1., rows) ** i for i in range(ny + 1)]).T
+    X = np.vstack([np.linspace(-1., 1., cols) ** j for j in range(nx + 1)]).T
+    model = np.dot(np.dot(Y, coef.reshape(ny + 1, nx + 1)), X.T)
+    # Reference pixels hold no light: no scattered light there
+    model[:4], model[-4:], model[:, :4], model[:, -4:] = 0., 0., 0., 0.
+
+    return model.astype(np.float32), gap
+
+# ---------------------------------------------------------------------------- #
+def scattered_light_plot(work, image, gap, model):
+# ---------------------------------------------------------------------------- #
+    '''
+    Top: cross-dispersion profile of the exposure, gap pixels and scattered-light model (median of the central columns).
+    Middle: dispersion profile of the gap pixels and model (median of the detector edge rows).
+    Bottom: inter-fiber residuals (exposure - model) on the detector, median per row in 32-column bins.
+    '''
+    rows, cols = image.shape
+    row_idx, col_idx = np.arange(rows), np.arange(cols)
+    centre = slice(cols // 2 - 128, cols // 2 + 128)
+    gap_image = np.where(gap, image, np.nan)
+    gap_rows = gap[:, centre].any(axis=1)
+    gap_cols = gap.any(axis=0)
+    # Gap rows clean in at least 90% of columns: the same rows for data and model along the dispersion
+    full_rows = gap.mean(axis=1) >= 0.9
+    model_color = '#6399bb'
+
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 13), gridspec_kw={'hspace': 0.55})
+
+    # Across the slit
+    ax1.plot(row_idx, np.nanmedian(image[:, centre], axis=1), color='grey', lw=0.5, label='frame')
+    ax1.scatter(row_idx[gap_rows], np.nanmedian(gap_image[gap_rows, centre], axis=1), s=6, color='black', zorder=3, label='gap pixels')
+    ax1.plot(row_idx, np.median(model[:, centre], axis=1), color=model_color, lw=1.5, zorder=4, label='scattered-light model')
+    ax1.set_ylim(min(0., np.min(model[:, centre])), 4 * np.max(model[:, centre]))
+    ax1.set_xlabel('row [pixel]', fontsize=15, labelpad=15)
+    ax1.set_ylabel('counts / s', fontsize=15, labelpad=15)
+    ax1.set_title('cross-dispersion profile (median of central {0} columns)'.format(centre.stop - centre.start), fontsize=15, pad=15)
+    ax1.legend(fontsize=11, loc='upper right')
+
+    # Along the dispersion
+    ax2.step(col_idx[gap_cols], np.nanmedian(gap_image[full_rows][:, gap_cols], axis=0), where='mid', color='grey', lw=0.6, label='gap pixels')
+    ax2.plot(col_idx[gap_cols], np.median(model[full_rows][:, gap_cols], axis=0), color=model_color, lw=1.5, label='scattered-light model')
+    ax2.set_xlabel('column [pixel]', fontsize=15, labelpad=15)
+    ax2.set_ylabel('counts / s', fontsize=15, labelpad=15)
+    ax2.set_title('dispersion profile (median of detector edge rows)', fontsize=15, pad=15)
+    ax2.legend(fontsize=11, loc='upper right')
+
+    # Residual on the detector: median per row in 32-column bins, as a percentage of the model
+    bin_w = 32
+    pr, pc, pv = [], [], []
+    for c0 in range(0, cols, bin_w):
+        g = gap[:, c0:c0 + bin_w]
+        use = g.sum(axis=1) >= bin_w // 2
+        resid = np.nanmedian(np.where(g[use], image[use, c0:c0 + bin_w] - model[use, c0:c0 + bin_w], np.nan), axis=1)
+        pv.append(100 * resid / np.median(model[use, c0:c0 + bin_w], axis=1))
+        pr.append(np.flatnonzero(use))
+        pc.append(np.full(use.sum(), c0 + 0.5 * (g.shape[1] - 1)))
+    pr, pc, pv = np.concatenate(pr), np.concatenate(pc), np.concatenate(pv)
+    sc = ax3.scatter(pc, pr, c=pv, s=4, marker='s', cmap='coolwarm', vmin=-20, vmax=20)
+    cb = fig.colorbar(sc, ax=ax3, pad=0.02)
+    cb.set_label('residual [% of model]', fontsize=12, labelpad=12)
+    # Pad the limits so the slit-end rows are visible
+    ax3.set_xlim(-0.02 * cols, 1.02 * cols)
+    ax3.set_ylim(-0.04 * rows, 1.04 * rows)
+    ax3.set_xlabel('column [pixel]', fontsize=15, labelpad=15)
+    ax3.set_ylabel('row [pixel]', fontsize=15, labelpad=15)
+    ax3.set_title('inter-fiber residuals (exp - model)', fontsize=15, pad=15)
+
+    plot_dir = get_plot_dir(work, 'scattered_light')
+    png_file = '{0}_scattered_light.png'.format(work['file'])
+    fig.savefig(os.path.join(plot_dir, png_file), dpi=180, format='png', bbox_inches='tight')
+    plt.close(fig)
+
+    return
 
 
 # ---------------------------------------------------------------------------- #
