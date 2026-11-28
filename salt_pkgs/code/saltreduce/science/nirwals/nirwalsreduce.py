@@ -1013,8 +1013,6 @@ def reduce_reference(hdu, solutions, traces, fibres, work, log):
 
     # Rectify extracted fibres
     rectify_fibres(traces, fibres, ws, wf, work, log)
-    work['good_pixels'] = {fid: orient_fibre_flux(f) for fid, f in work['good_pixels'].items()}
-    work['variances'] = {fid: orient_fibre_flux(f) for fid, f in work['variances'].items()}
 
     # Stack fibre flux image: fibre type 'all'
     fibre_image = stack_fibre_image(traces, fibres)
@@ -1113,8 +1111,6 @@ def reduce_science(hdu, solutions, traces, fibres, work, log):
         sky_offsets = load_sky_fibre_offsets(hdu[PRIMARY].header['OBJECT'], traces, work, log)
     # Rectify extracted fibres
     sky_offsets = rectify_fibres(traces, fibres, ws, wf, work, log, sky_offsets=sky_offsets)
-    work['good_pixels'] = {fid: orient_fibre_flux(f) for fid, f in work['good_pixels'].items()}
-    work['variances'] = {fid: orient_fibre_flux(f) for fid, f in work['variances'].items()}
     # Stack fibre flux image: fibre type 'all'
     fibre_image = stack_fibre_image(traces, fibres)
     # Stack good pixels count image: fibre type 'all'
@@ -1150,7 +1146,7 @@ def reduce_science(hdu, solutions, traces, fibres, work, log):
     work['slit_pos'] = np.array([get_fibre_centre(traces[fid], mid_col, work) for fid in fibres.keys()], dtype=float)
 
     # Fit and subtract continuum, using the sky exposure's own skyline mask for the science frame
-    cf_image, cs_image = fit_and_subtract_continuum_for_image(hdu, 'sci', image, work, log, sky_bundle_mask)
+    cf_image, cs_image = fit_and_subtract_continuum_for_image(hdu, 'sci', image, work, log, sky_bundle_mask, gpcnt_image)
     # Write new fits file: continuum fit
     write_new_fits(hdu, cf_image, None, '', 'cf', work, log, fiber_ids=fibermap)
     # Write new fits file: continuum subtracted
@@ -1624,8 +1620,27 @@ def rectify_fibres(traces, fibres, ws, wf, work, log, sky_offsets=None):
             # Measure skyline fibre offsets on this exposure
             sky_offsets = set_skyline_fibre_offsets(traces, tmp, work, log)
 
+    # Native unusable pixels: skipped by the extraction (zero flux) or without good pixels
+    unusable = {fibre_id: orient_fibre_flux((f == 0) | (work['good_pixels'][fibre_id] == 0)) for fibre_id, f in fibres.items()}
     # Rectify fibres (with fibre offsets)
-    rectify(traces, fibres, ws, wf, work, sky_offsets=sky_offsets)
+    positions = rectify(traces, fibres, ws, wf, work, sky_offsets=sky_offsets)
+
+    # Resample good pixels and variance with the same wavelengths as the flux
+    for fibre_id, pos in positions.items():
+        gp = orient_fibre_flux(work['good_pixels'][fibre_id])
+        var = orient_fibre_flux(work['variances'][fibre_id])
+        # Neighbouring native pixels and interpolation weight
+        i0 = np.clip(np.floor(pos).astype(int), 0, gp.size - 1)
+        i1 = np.clip(i0 + 1, 0, gp.size - 1)
+        t = pos - i0
+        # Unusable if either native pixel is unusable, or outside the fibre's wavelengths
+        bad = unusable[fibre_id][i0] | (unusable[fibre_id][i1] & (t > 0)) | (pos < 0)
+        # Linear interpolation, variance with the squared weights
+        gp = (1 - t) * gp[i0] + t * gp[i1]
+        with np.errstate(invalid='ignore'):
+            var = (1 - t) ** 2 * var[i0] + t ** 2 * var[i1]
+        work['good_pixels'][fibre_id] = np.where(bad, 0., gp)
+        work['variances'][fibre_id] = np.where(bad | ~np.isfinite(var), np.inf, var)
 
     return sky_offsets
 
@@ -1635,6 +1650,7 @@ def rectify(traces, fibres, ws, wf, work, sky_offsets=None):
     '''
     Interpolate each fibre onto the wavelength array: arc wavelength solution with the fibre's zero point and arc
     fibre offset, plus its skyline offset linear in wavelength about the band centre, when given.
+    Returns each fibre's native pixel position of every wavelength array pixel.
     '''
 
     # Set zero points fit
@@ -1649,6 +1665,8 @@ def rectify(traces, fibres, ws, wf, work, sky_offsets=None):
     fibre_offset = 0.
     # Band centre: reference wavelength of the skyline offset slope
     w_centre = 0.5 * (work['we'][0] + work['we'][-1])
+    # Initialise native pixel positions dictionary
+    positions = {}
 
     # Loop for extracted fibres...
     for fibre_id, f in fibres.items():
@@ -1683,8 +1701,10 @@ def rectify(traces, fibres, ws, wf, work, sky_offsets=None):
         f = np.interp(work['we'], w, f) # , left=0., right=0.)
         # Update 1D fibre flux array in extracted fibres dictionary
         fibres[fibre_id] = f
+        # Native pixel position of each wavelength array pixel (-1 outside the fibre's wavelengths)
+        positions[fibre_id] = np.interp(work['we'], w, np.arange(w.size, dtype=float), left=-1., right=-1.)
 
-    return
+    return positions
 
 # ---------------------------------------------------------------------------- #
 def set_fibre_offsets(fibres, w_refs, half_widths, work):
@@ -1811,7 +1831,7 @@ def fit_and_subtract_continuum_for_fibre(key, id, work, log):
     return farr
 
 # ---------------------------------------------------------------------------- #
-def fit_and_subtract_continuum_for_image(hdu, key, image, work, log, sky_bundle_mask):
+def fit_and_subtract_continuum_for_image(hdu, key, image, work, log, sky_bundle_mask, gpcnt_image):
 # ---------------------------------------------------------------------------- #
 
     # Add message to log
@@ -1857,7 +1877,9 @@ def fit_and_subtract_continuum_for_image(hdu, key, image, work, log, sky_bundle_
 
         # set masks for continuum fitting (1D version for fitting and 2D version for plotting)
         image_fit_mask = edges_image_mask & ~skyline_image_mask
-        row_fit_mask = edges_row_mask & ~skyline_row_mask
+        # Unusable pixels (no valid extraction) are left out of the fit
+        usable_row_mask = gpcnt_image[i, :] != 0
+        row_fit_mask = edges_row_mask & ~skyline_row_mask & usable_row_mask
 
         plot = i in diagnostic_rows
 
@@ -1866,7 +1888,7 @@ def fit_and_subtract_continuum_for_image(hdu, key, image, work, log, sky_bundle_
 
         # if unable to dertermine continuum with skylines masked, try again with just edge mask
         if cf is None:
-            cf = fit_continuum(key, 'row', i + 1, xarr, yarr, edges_row_mask, work, log, plot=plot, quiet=True)
+            cf = fit_continuum(key, 'row', i + 1, xarr, yarr, edges_row_mask & usable_row_mask, work, log, plot=plot, quiet=True)
         # if it still fails ...
         if cf is None:
             if int(np.count_nonzero(edges_row_mask)) < min_pts:
@@ -2042,31 +2064,6 @@ def sky_scale_projection(sci_image, sky_image, line_mask, axis, n_sigma, n_iter,
     return scale, scale_var
 
 # ---------------------------------------------------------------------------- #
-def crop_to_native_width(full, n_native):
-# ---------------------------------------------------------------------------- #
-    '''
-    Crop a full (rectified) flux array back down to the native pixel width
-    '''
-    off = full.shape[1] - n_native
-    if off < 0:
-        return full   # flux narrower than native -- write_new_fits does its own cropping from here
-    return full[:, off:off + n_native]
-
-# ---------------------------------------------------------------------------- #
-def align_native_width(var, n_flux):
-# ---------------------------------------------------------------------------- #
-    '''
-    Align a native-pixel-width per-fiber variance array onto the rectified FLUX width.
-    '''
-    n_native = var.shape[1]
-    off = n_flux - n_native
-    if off < 0:
-        return var[:, -off:-off + n_flux].astype(np.float32)
-    aligned = np.full((var.shape[0], n_flux), np.inf, dtype=np.float32)
-    aligned[:, off:off + n_native] = var
-    return aligned
-
-# ---------------------------------------------------------------------------- #
 def continuum_fit_variance(cs_image, cf_image, work):
 # ---------------------------------------------------------------------------- #
     '''
@@ -2137,7 +2134,7 @@ def fit_sky_bundle_continuum(sky_bundle_mask, sci_cs_image, sci_cf_image, sky_cs
 
     # Variance of each median -- weights the fits below
     fit_mask = has_cols & continuum_interline_col
-    sci_var_rows = align_native_width(sci_variance_image, sci_cf_image.shape[1])[sky_bundle_mask]
+    sci_var_rows = sci_variance_image[sky_bundle_mask]
     med_sci_var = variance_of_median(sci_var_rows, valid_edge)
     sci_yerr = np.sqrt(med_sci_var) if np.any(np.isfinite(med_sci_var[fit_mask])) else None
     sky_yerr = None
@@ -2402,7 +2399,7 @@ def subtract_sky(hdu, sci_cf_image, sci_cs_image, sky_bundle_mask, sci_variance_
     obj_bundle_mask = ~sky_bundle_mask   # exclude sky-bundle fibres
 
     # Science exposure's IVAR
-    sci_var_image = align_native_width(sci_variance_image, sci_cs_image.shape[1]) if sci_variance_image is not None else None
+    sci_var_image = sci_variance_image
 
     # Load sky frame images; without a sky frame, fall back to the sky bundle
     sky_frame = load_sky_frame(trg_name, work, log) if sky == 'sky_frame' else None
@@ -2452,8 +2449,8 @@ def subtract_sky(hdu, sci_cf_image, sci_cs_image, sky_bundle_mask, sci_variance_
 
     # Combine with the science exposure's own extraction variance -- final output is object-bundle only
     variance_image_sky_sub = (sci_variance_image
-                               + crop_to_native_width(cont['variance'], sci_variance_image.shape[1])
-                               + crop_to_native_width(lines['variance'], sci_variance_image.shape[1]))
+                               + cont['variance']
+                               + lines['variance'])
     fiber_ids_obj = np.array(fiber_ids)[obj_bundle_mask]
 
     # Diagnostic plots
@@ -2719,29 +2716,27 @@ def sky_subtraction_plots(work, sky, lines, cont, sci_cs_image, sci_cf_image, sk
     sky_continuum_2d_plot(work, steps)
 
     # 1D diagnostic plots: 10 brightest object-bundle fibers, through each sky-subtraction stage
-    n_native = sci_variance_image.shape[1]
-    wave_native = work['we'][-n_native:]
-    raw_flux_native = crop_to_native_width(sci_cs_image + sci_cf_image, n_native)[obj_bundle_mask]
-    sky_continuum_native = crop_to_native_width(sky_cf_image_scaled, n_native)[obj_bundle_mask]
-    science_continuum_native = crop_to_native_width(sci_cf_image, n_native)[obj_bundle_mask]
-    skyline_flux_native = crop_to_native_width(sci_image + sci_cf_image, n_native)[obj_bundle_mask]
-    final_flux_native = crop_to_native_width(sci_image_with_cont, n_native)[obj_bundle_mask]
-    raw_variance_native = sci_variance_image[obj_bundle_mask]
-    skyline_variance_native = raw_variance_native + crop_to_native_width(lines['variance'], n_native)[obj_bundle_mask]
-    final_variance_native = variance_image_sky_sub[obj_bundle_mask]
-    gpcnt_native = gpcnt_image[obj_bundle_mask]
+    raw_flux = (sci_cs_image + sci_cf_image)[obj_bundle_mask]
+    sky_continuum = sky_cf_image_scaled[obj_bundle_mask]
+    science_continuum = sci_cf_image[obj_bundle_mask]
+    skyline_flux = (sci_image + sci_cf_image)[obj_bundle_mask]
+    final_flux = sci_image_with_cont[obj_bundle_mask]
+    raw_variance = sci_variance_image[obj_bundle_mask]
+    skyline_variance = raw_variance + lines['variance'][obj_bundle_mask]
+    final_variance = variance_image_sky_sub[obj_bundle_mask]
+    gpcnt = gpcnt_image[obj_bundle_mask]
 
-    brightness = np.nanmedian(np.where(raw_flux_native > 0, raw_flux_native, np.nan), axis=1)
+    brightness = np.nanmedian(np.where(raw_flux > 0, raw_flux, np.nan), axis=1)
     order = np.argsort(np.where(np.isfinite(brightness), brightness, -np.inf))
     bright_idx = order[-10:][::-1]
     for rank, i in enumerate(bright_idx, start=1):
         sky_subtraction_1d_diagnostic_plot(
-            work, fiber_ids_obj[i], 'brightest {0}'.format(rank), wave_native,
-            raw_flux_native[i], raw_variance_native[i],
-            sky_continuum_native[i], science_continuum_native[i],
-            skyline_flux_native[i], skyline_variance_native[i],
-            final_flux_native[i], final_variance_native[i],
-            gpcnt_native[i], 'sky-continuum scaled' if scale_sky_cont else 'sky continuum')
+            work, fiber_ids_obj[i], 'brightest {0}'.format(rank), work['we'],
+            raw_flux[i], raw_variance[i],
+            sky_continuum[i], science_continuum[i],
+            skyline_flux[i], skyline_variance[i],
+            final_flux[i], final_variance[i],
+            gpcnt[i], 'sky-continuum scaled' if scale_sky_cont else 'sky continuum')
 
 
 # ---------------------------------------------------------------------------- #
@@ -3339,42 +3334,31 @@ def write_new_fits(hdu, new_image, gp_image, prefix, tag, work, log, skycorr=Non
     hdu_flux.header['EXTVER'] = (1, 'Extension number')
     hdu_new.append(hdu_flux)
 
-    # --- 2 IVAR / 3 MASK (BPM, GPCNT == 0) ---
+    # --- 2 IVAR / 3 MASK / 4 GPCNT (on the FLUX wavelengths) ---
     if gp_image is not None:
-        gp = np.asarray(gp_image)
-        var = np.asarray(variance_image) if variance_image is not None else None
-        n_flux, n_gp = new_image.shape[1], gp.shape[1]
+        gp = np.asarray(gp_image, dtype=np.float32)
 
-        # FLUX and GPCNT (and VARIANCE, same native width as GPCNT) can have different widths
-        # Rectification adds dead pixels to the blue edge of FLUX that GPCNT doesn't have
-        # need to re-align them
-        off = n_flux - n_gp
-        if off < 0:
-            gp = gp[:, -off:-off + n_flux]  # GPCNT wider, drop its extra
-            if var is not None:
-                var = var[:, -off:-off + n_flux]
-            off, n_gp = 0, n_flux
-
-        if var is not None:
-            # extraction variance (read noise + shot noise + dark current), slotted into the full FLUX width
-            ivar_gp = np.zeros_like(var, dtype=np.float32)
+        if variance_image is not None:
+            # extraction variance (read noise + shot noise + dark current)
+            var = np.asarray(variance_image)
+            ivar = np.zeros(var.shape, dtype=np.float32)
             good = np.isfinite(var) & (var > 0)
-            ivar_gp[good] = 1.0 / var[good]
-            ivar = np.zeros((gp.shape[0], n_flux), dtype=np.float32)  # unmatched edge = 0
-            ivar[:, off:off + n_gp] = ivar_gp
+            ivar[good] = 1.0 / var[good]
             hdu_ivar = fits.ImageHDU(data=ivar, name='IVAR')
             hdu_ivar.header['EXTNAME'] = ('IVAR', 'inverse variance of FLUX (read noise + shot noise + dark current)')
             hdu_new.append(hdu_ivar)
 
-        # Unmatched edge starts all-bad
-        # fill the rest from GPCNT.
-        mask = np.ones((gp.shape[0], n_flux), dtype=np.int16)
-        mask[:, off:off + n_gp] = (gp == 0).astype(np.int16)
-        hdu_mask = fits.ImageHDU(data=mask, name='MASK')
-        hdu_mask.header['EXTNAME'] = ('MASK', 'bad-pixel mask (1 = bad, gpcnt == 0)')
+        # Unusable pixels: no valid extraction
+        hdu_mask = fits.ImageHDU(data=(gp == 0).astype(np.int16), name='MASK')
+        hdu_mask.header['EXTNAME'] = ('MASK', 'unusable-pixel mask (1 = no valid extraction)')
         hdu_new.append(hdu_mask)
 
-    # --- FIBERMAP (row identity: IFU_ID/TYPE/BLOCK, same row order as FLUX; skyline wavelength offset for sky and science) ---
+        # Good detector pixels in each fibre aperture
+        hdu_gpcnt = fits.ImageHDU(data=gp, name=GPCNT)
+        hdu_gpcnt.header['EXTNAME'] = (GPCNT, 'good detector pixels in each fiber aperture (0 = unusable)')
+        hdu_new.append(hdu_gpcnt)
+
+    # --- 5 FIBERMAP (row identity: IFU_ID/TYPE/BLOCK, same row order as FLUX; skyline wavelength offset for sky and science) ---
     if fiber_ids is not None:
         ifu_id = np.asarray(fiber_ids['ifu_id'], dtype=np.int32)
         ftype = np.array(fiber_ids['type'])
@@ -3393,13 +3377,13 @@ def write_new_fits(hdu, new_image, gp_image, prefix, tag, work, log, skycorr=Non
         hdu_fibermap.header['EXTNAME'] = ('FIBERMAP', 'row identity: IFU_ID/TYPE/BLOCK, same order as FLUX')
         hdu_new.append(hdu_fibermap)
 
-    # --- 4 WAVE ---
+    # --- 6 WAVE ---
     hdu_wave = fits.ImageHDU(data=np.asarray(work['we'], dtype=np.float32), name='WAVE')
     hdu_wave.header['EXTNAME'] = ('WAVE', 'wavelength vector')
     hdu_wave.header['BUNIT'] = ('Angstrom', 'Wavelength unit')
     hdu_new.append(hdu_wave)
 
-    # --- 5 SPECRES (median R across fibers) ---
+    # --- 7 SPECRES (median R across fibers) ---
     res = work.get('specres_fit')
     if res is not None:
         R = evaluate_resolution(res, work['we'])            # median R across fibres
@@ -3412,13 +3396,13 @@ def write_new_fits(hdu, new_image, gp_image, prefix, tag, work, log, skycorr=Non
         write_resolution_header(hdu_res.header, res)
         hdu_new.append(hdu_res)
 
-    # --- 6 OBSINFO (observation metadata) ---
+    # --- 8 OBSINFO (observation metadata) ---
     hdu_obs = fits.ImageHDU(name='OBSINFO')
     hdu_obs.header.extend(orig, strip=True, update=True)   # copy obs keywords, drop structural cards
     hdu_obs.header['EXTNAME'] = ('OBSINFO', 'observation metadata')
     hdu_new.append(hdu_obs)
 
-    # --- 7 SKYCORR (sky model subtracted) ---
+    # --- 9 SKYCORR (sky model subtracted) ---
     if skycorr is not None:
         hdu_sky = fits.ImageHDU(data=np.asarray(skycorr, dtype=np.float32), name='SKYCORR')
         hdu_sky.header['EXTNAME'] = ('SKYCORR', 'sky (line + continuum) model subtracted')

@@ -592,6 +592,10 @@ def extract_fibre_optimal(sci, gpm, flt, gain, read_noise, aperture_weight, dark
         good_px &= ~outlier
         # -------------------
 
+    # skip columns with too few good pixels (no flux or variance)
+    F[frac_use < min_frac_use] = 0.0
+    var[frac_use < min_frac_use] = np.inf
+
     if apply_flat_response:
         # same sum as P's normalisation (these cancel out in flat fielding)
         flt_col_sums = flt_ap.sum(axis=0)
