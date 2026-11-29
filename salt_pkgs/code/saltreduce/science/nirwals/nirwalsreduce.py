@@ -769,7 +769,7 @@ def scattered_light_plot(work, image, gap, model):
     '''
     Top: cross-dispersion profile of the exposure, gap pixels and scattered-light model (median of the central columns).
     Middle: dispersion profile of the gap pixels and model (median of the detector edge rows).
-    Bottom: inter-fiber residuals (exposure - model) on the detector, median per row in 32-column bins.
+    Bottom: V-groove block gap residuals (exposure - model) on the detector, median per row in 32-column bins.
     '''
     rows, cols = image.shape
     row_idx, col_idx = np.arange(rows), np.arange(cols)
@@ -820,7 +820,7 @@ def scattered_light_plot(work, image, gap, model):
     ax3.set_ylim(-0.04 * rows, 1.04 * rows)
     ax3.set_xlabel('column [pixel]', fontsize=15, labelpad=15)
     ax3.set_ylabel('row [pixel]', fontsize=15, labelpad=15)
-    ax3.set_title('inter-fiber residuals (exp - model)', fontsize=15, pad=15)
+    ax3.set_title('V-groove block gap residuals (exp - model)', fontsize=15, pad=15)
 
     plot_dir = get_plot_dir(work, 'scattered_light')
     png_file = '{0}_scattered_light.png'.format(work['file'])
@@ -1851,11 +1851,10 @@ def fit_and_subtract_continuum_for_image(hdu, key, image, work, log, sky_bundle_
     # broadcast skyline mask (True = on a skyline) to the full image shape
     skyline_image_mask = np.broadcast_to(work['skyline_mask'], (rows, cols))
 
-    # Fibres whose continuum fit gets its own diagnostic plot -- the brightest object-bundle fibres
+    # Fibres whose continuum fit gets its own diagnostic plot -- the object-bundle fibres with the most good pixels
     n_diagnostic_fibers = 10
-    brightness = np.nanmedian(np.where(image > 0, image, np.nan), axis=1)
-    brightness = np.where(np.isfinite(brightness) & ~sky_bundle_mask, brightness, -np.inf)
-    diagnostic_rows = set(np.argsort(brightness)[-n_diagnostic_fibers:])
+    n_good = np.where(~sky_bundle_mask, np.sum(gpcnt_image, axis=1), -np.inf)
+    diagnostic_rows = set(np.argsort(n_good)[-n_diagnostic_fibers:])
     if work['output']['plot_continuum_fit']:
         log.message('   - diagnostic plots for continuum fit', with_header=False)
 
@@ -1884,11 +1883,11 @@ def fit_and_subtract_continuum_for_image(hdu, key, image, work, log, sky_bundle_
         plot = i in diagnostic_rows
 
         # Fit continuum
-        cf = fit_continuum(key, 'row', i + 1, xarr, yarr, row_fit_mask, work, log, plot=plot, quiet=True)
+        cf = fit_continuum(key, 'fiber', i, xarr, yarr, row_fit_mask, work, log, plot=plot, quiet=True, gpcnt=gpcnt_image[i])
 
         # if unable to dertermine continuum with skylines masked, try again with just edge mask
         if cf is None:
-            cf = fit_continuum(key, 'row', i + 1, xarr, yarr, edges_row_mask & usable_row_mask, work, log, plot=plot, quiet=True)
+            cf = fit_continuum(key, 'fiber', i, xarr, yarr, edges_row_mask & usable_row_mask, work, log, plot=plot, quiet=True, gpcnt=gpcnt_image[i])
         # if it still fails ...
         if cf is None:
             if int(np.count_nonzero(edges_row_mask)) < min_pts:
@@ -1920,7 +1919,7 @@ def fit_and_subtract_continuum_for_image(hdu, key, image, work, log, sky_bundle_
     return cf_image, cs_image
     
 # ---------------------------------------------------------------------------- #
-def fit_continuum(key, tag, id, xarr, yarr, mask, work, log, yerr=None, plot=False, quiet=False):
+def fit_continuum(key, tag, id, xarr, yarr, mask, work, log, yerr=None, plot=False, quiet=False, gpcnt=None):
 # ---------------------------------------------------------------------------- #
 
     # Check if flux must be sigma clipped
@@ -1956,7 +1955,7 @@ def fit_continuum(key, tag, id, xarr, yarr, mask, work, log, yerr=None, plot=Fal
 
     # Plot continuum fit
     if plot:
-        plot_continuum_fit(key, tag, id, xarr, yarr, ysig, cf, mask, work, log)
+        plot_continuum_fit(key, tag, id, xarr, yarr, ysig, cf, mask, work, log, gpcnt=gpcnt)
     return cf
 
 # ---------------------------------------------------------------------------- #
@@ -4157,7 +4156,7 @@ def plot_zero_points_fit(ws, work, log):
     return
 
 # ---------------------------------------------------------------------------- #
-def plot_continuum_fit(key, tag, id, xarr, yarr, ysig, cf, mask, work, log):
+def plot_continuum_fit(key, tag, id, xarr, yarr, ysig, cf, mask, work, log, gpcnt=None):
 # ---------------------------------------------------------------------------- #
 
     if not work['output']['plot_continuum_fit']: return
@@ -4180,12 +4179,12 @@ def plot_continuum_fit(key, tag, id, xarr, yarr, ysig, cf, mask, work, log):
     # - xlim
     plot_dict['xlim']['min'] = xarr.min()
     plot_dict['xlim']['max'] = xarr.max()
-    # - ylim: zoom to the continuum fit's own range, not the raw (noisier) spectrum's
-    cf_finite = cf_vals[np.isfinite(cf_vals)]
-    if cf_finite.size == 0:
-        cf_finite = yarr[np.isfinite(yarr)]
-    plot_dict['ylim']['min'] = cf_finite.min() if cf_finite.size else np.nan
-    plot_dict['ylim']['max'] = cf_finite.max() if cf_finite.size else np.nan
+    # - ylim: spectrum in the fitted pixels together with the fit and zero, so both the continuum level and the fit are visible
+    fit_vals = np.concatenate([np.asarray(ysig)[mask], cf_vals[mask], [0.]])
+    fit_vals = fit_vals[np.isfinite(fit_vals)]
+    lo, hi = np.percentile(fit_vals, [1, 99]) if fit_vals.size else (np.nan, np.nan)
+    pad = 0.3 * (hi - lo)
+    plot_dict['ylim']['min'], plot_dict['ylim']['max'] = lo - pad, hi + pad
     # Set plot axis properties
     set_plot_axis_properties(ax, **plot_dict)
     ax.set_xlabel('')
@@ -4202,9 +4201,15 @@ def plot_continuum_fit(key, tag, id, xarr, yarr, ysig, cf, mask, work, log):
     # Set legend
     set_legend(ax, plot_dict)
 
-    ax_gpm.step(xarr, mask, where='mid', color='grey', alpha=0.8, linewidth=0.6)
-    ax_gpm.fill_between(xarr, 0, mask, step='mid', color='black', alpha=0.15)
-    ax_gpm.set_ylabel('good pixels', fontsize=plot_dict['label_fontsize'], labelpad=plot_dict['labelpad'])
+    # Good detector pixels per column (the fit mask is shown as grey bands above)
+    if gpcnt is not None:
+        ax_gpm.fill_between(xarr, 0, gpcnt, step='mid', color='grey', alpha=0.5)
+        ax_gpm.set_ylim(0, np.nanmax(gpcnt) + 1)
+        ax_gpm.set_ylabel('# good pixels', fontsize=12, labelpad=plot_dict['labelpad'])
+    else:
+        ax_gpm.step(xarr, mask, where='mid', color='grey', alpha=0.8, linewidth=0.6)
+        ax_gpm.fill_between(xarr, 0, mask, step='mid', color='black', alpha=0.15)
+        ax_gpm.set_ylabel('fit pixels', fontsize=12, labelpad=plot_dict['labelpad'])
     ax_gpm.set_xlabel(plot_dict['xlabel'], fontsize=plot_dict['label_fontsize'], labelpad=plot_dict['labelpad'])
     ax_gpm.set_xlim(xarr.min(), xarr.max())
 
