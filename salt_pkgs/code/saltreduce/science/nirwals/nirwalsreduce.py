@@ -365,6 +365,9 @@ def reduce_files(config_r, fits_files, log):
                 # Move on!
                 continue
 
+            # Set flat field file with the exposure filter
+            match_flat_filter(hdu, work, log)
+
             # Set other work variables
             set_other_work_variables(hdu, traces, work)
             # Initialise good pixels dictionary in work dictionary
@@ -544,6 +547,40 @@ def set_fibre_traces(config_f, work, log):
         traces = {}
 
     return traces
+
+# ---------------------------------------------------------------------------- #
+def match_flat_filter(hdu, work, log):
+# ---------------------------------------------------------------------------- #
+
+    # Set exposure filter (camera filter wheel)
+    cfw = hdu[PRIMARY].header.get('CFW')
+    # Set traces flat field file
+    flat_file = work['flat']['reference']
+
+    # Check if traces flat field filter matches exposure filter
+    if cfw is None or fits.getheader(flat_file).get('CFW') == cfw:
+        return
+
+    # Loop for same-night flat field files...
+    for candidate in sorted(glob.glob(os.path.join(os.path.dirname(flat_file), '*Flat[0-9]*.fits'))):
+        with fits.open(candidate, mode='readonly') as fltlist:
+            # Set flat field db config id
+            key_dict = key_values(fltlist, work['config_key']['lists']['db_config'], include_blank=False)
+            config = key_values_id(work['config_key']['frmts'], key_dict)
+            # Check flat field config id and filter
+            if config == work['db_config'] and fltlist[PRIMARY].header.get('CFW') == cfw:
+                # Add message to log
+                msg = '   - set flat field file: {0} (matches {1})'.format(os.path.basename(candidate), cfw)
+                log.message(msg, with_header=False)
+                # Set flat field image file name in work dictionary
+                work['flat']['reference'] = candidate
+                return
+
+    # Add message to log
+    msg = '   - WARNING: no flat field file matches {0}; keeping {1}'.format(cfw, os.path.basename(flat_file))
+    log.message(msg, with_header=False)
+
+    return
 
 # ---------------------------------------------------------------------------- #
 def set_other_work_variables(hdu, traces, work):
