@@ -805,7 +805,7 @@ def scattered_light_plot(work, image, gap, model):
 # ---------------------------------------------------------------------------- #
     '''
     Top: cross-dispersion profile of the exposure, gap pixels and scattered-light model (median of the central columns).
-    Middle: dispersion profile of the gap pixels and model (median of the detector edge rows).
+    Middle: dispersion profile of each gap (32-column binned medians, as in the fit) and the model at the same rows.
     Bottom: V-groove block gap residuals (exposure - model) on the detector, median per row in 32-column bins.
     '''
     rows, cols = image.shape
@@ -813,9 +813,6 @@ def scattered_light_plot(work, image, gap, model):
     centre = slice(cols // 2 - 128, cols // 2 + 128)
     gap_image = np.where(gap, image, np.nan)
     gap_rows = gap[:, centre].any(axis=1)
-    gap_cols = gap.any(axis=0)
-    # Gap rows clean in at least 90% of columns: the same rows for data and model along the dispersion
-    full_rows = gap.mean(axis=1) >= 0.9
     model_color = '#6399bb'
 
     fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 13), gridspec_kw={'hspace': 0.55})
@@ -830,16 +827,34 @@ def scattered_light_plot(work, image, gap, model):
     ax1.set_title('cross-dispersion profile (median of central {0} columns)'.format(centre.stop - centre.start), fontsize=15, pad=15)
     ax1.legend(fontsize=11, loc='upper right')
 
-    # Along the dispersion
-    ax2.step(col_idx[gap_cols], np.nanmedian(gap_image[full_rows][:, gap_cols], axis=0), where='mid', color='grey', lw=0.6, label='gap pixels')
-    ax2.plot(col_idx[gap_cols], np.median(model[full_rows][:, gap_cols], axis=0), color=model_color, lw=1.5, label='scattered-light model')
+    # Along the dispersion: each gap (contiguous gap rows in at least 10% of columns), coloured by row
+    r = np.flatnonzero(gap.mean(axis=1) >= 0.1)
+    gap_id = np.cumsum(np.r_[0, np.diff(r) > 1])
+    n_gaps = gap_id.max() + 1 if r.size else 0
+    bin_w = 32
+    for k in range(n_gaps):
+        g_rows = r[gap_id == k]
+        color = plt.cm.rainbow(k / max(n_gaps - 1, 1))
+        # Binned medians, as in the fit
+        bc, bv = [], []
+        for c0 in range(0, cols, bin_w):
+            g = gap[g_rows, c0:c0 + bin_w]
+            use = g.sum(axis=1) >= bin_w // 2
+            if not use.any():
+                continue
+            v = np.nanmedian(np.where(g[use], image[g_rows[use], c0:c0 + bin_w], np.nan), axis=1)
+            bc.append(c0 + 0.5 * (g.shape[1] - 1))
+            bv.append(np.median(v))
+        # Model where the gap has pixels
+        fit = np.where(gap[g_rows].any(axis=0), np.median(model[g_rows], axis=0), np.nan)
+        ax2.scatter(bc, bv, s=12, color=color, alpha=0.3, edgecolors='none')
+        ax2.plot(col_idx, fit, color=color, lw=1.5, label='rows {0}-{1}'.format(g_rows[0], g_rows[-1]))
     ax2.set_xlabel('column [pixel]', fontsize=15, labelpad=15)
     ax2.set_ylabel('counts / s', fontsize=15, labelpad=15)
-    ax2.set_title('dispersion profile (median of detector edge rows)', fontsize=15, pad=15)
-    ax2.legend(fontsize=11, loc='upper right')
+    ax2.set_title('dispersion profile per gap (32-column medians: dots, model: lines)', fontsize=15, pad=15)
+    ax2.legend(fontsize=9, loc='upper left', bbox_to_anchor=(1.01, 1.0))
 
     # Residual on the detector: median per row in 32-column bins, as a percentage of the model
-    bin_w = 32
     pr, pc, pv = [], [], []
     for c0 in range(0, cols, bin_w):
         g = gap[:, c0:c0 + bin_w]
