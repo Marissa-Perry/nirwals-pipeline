@@ -19,6 +19,7 @@ import numpy as np
 from scipy.signal import find_peaks
 from scipy.signal import savgol_filter
 from scipy.optimize import curve_fit
+from scipy.interpolate import make_smoothing_spline
 # astropy imports
 from astropy.io import fits
 from astropy.stats import sigma_clip, mad_std
@@ -51,6 +52,7 @@ from ...primary.primary_reductions import set_dark_file
 # - spectroscopy.ifu
 from ...spectroscopy.ifu import extract_fibres
 from ...spectroscopy.ifu import get_plot_dir
+from ...spectroscopy.ifu import plot_flat_fielding
 # - spectroscopy.spectrograph
 from ...spectroscopy.spectrograph import set_spectrograph
 # - spectroscopy.spectrum
@@ -88,6 +90,8 @@ OBSDATE = '{0}/{1}'
 DEC = 8
 # Default kernel to convolve arrays
 KERN = [0, -1, -2, -3, -2, -1, 0, 1, 2, 3, 2, 1, 0]
+# Superflat smoothing spline, as the flux-calibration throughput spline (post_reduction_processing)
+SUPERFLAT_LAM = 20000
 
 # ---------------------------------------------------------------------------- #
 def reduce_data(obs_date, log_file, **kwargs):
@@ -651,8 +655,8 @@ def extract_fibres_from_image(hdu, traces, work, log):
     scatter = np.zeros(sci.shape, dtype=np.float32)
     # skip scattered light correction for arcs since they only need line centers
     if work['exp_type'] != 'arc':
-        scatter, gap = fit_scattered_light(sci, gpm, traces, work)
-        scattered_light_plot(work, sci, gap, scatter)
+        scatter, gap, points = fit_scattered_light(sci, gpm, traces, work)
+        scattered_light_plot(work, sci, gap, scatter, points)
         sci -= scatter
         # Add message to log
         msg = ' - subtract scattered light: median {0:.3f} counts/s/px'.format(np.median(scatter))
@@ -681,7 +685,7 @@ def extract_fibres_from_image(hdu, traces, work, log):
             # Set flat field image
             flt = fltlist[SCI].data.copy()
         # Subtract the flat's own scattered light
-        flt_scatter, _ = fit_scattered_light(flt, gpm, traces, work)
+        flt_scatter, _, _ = fit_scattered_light(flt, gpm, traces, work)
         flt -= flt_scatter
         # Add message to log
         msg = ' - subtract scattered light (flat): median {0:.1f} counts/s/px'.format(np.median(flt_scatter))
@@ -709,11 +713,12 @@ def extract_fibres_from_image(hdu, traces, work, log):
     exptime = hdu[PRIMARY].header['EXPTIME']
 
     # fiber extraction
-    fibres, good_pixels, variances = extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain, read_noise, exptime, work, log)
+    fibres, good_pixels, variances, flat_spectra = extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain, read_noise, exptime, work, log)
 
-    # Set good pixels and per-pixel variance dictionaries in work dictionary
+    # Set good pixels, per-pixel variance, and extracted flat dictionaries in work dictionary
     work['good_pixels'] = good_pixels
     work['variances'] = variances
+    work['flat_spectra'] = flat_spectra
 
     # Check if debug
     if work['debug']:
@@ -779,11 +784,14 @@ def fit_scattered_light(image, gpm, traces, work):
     x = 2. * pc / (cols - 1) - 1.
     A = np.column_stack([y ** i * x ** j for i in range(ny + 1) for j in range(nx + 1)])
     use = np.isfinite(pv)
+    points = {'row': pr, 'col': pc, 'value': pv, 'used': use}
     # Too few gap points to fit: no scattered light subtracted
     if use.sum() <= A.shape[1]:
-        return np.zeros(image.shape, dtype=np.float32), gap
+        return np.zeros(image.shape, dtype=np.float32), gap, points
     # Iterative 3-sigma clipping of the binned points
     for _ in range(3):
+        # Points in the final fit
+        points['used'] = use
         coef = np.linalg.lstsq(A[use], pv[use], rcond=None)[0]
         resid = pv - np.dot(A, coef)
         keep = use & (np.abs(resid) <= 3 * mad_std(resid[use]))
@@ -798,15 +806,15 @@ def fit_scattered_light(image, gpm, traces, work):
     # Reference pixels hold no light: no scattered light there
     model[:4], model[-4:], model[:, :4], model[:, -4:] = 0., 0., 0., 0.
 
-    return model.astype(np.float32), gap
+    return model.astype(np.float32), gap, points
 
 # ---------------------------------------------------------------------------- #
-def scattered_light_plot(work, image, gap, model):
+def scattered_light_plot(work, image, gap, model, points):
 # ---------------------------------------------------------------------------- #
     '''
     Top: cross-dispersion profile of the exposure, gap pixels and scattered-light model (median of the central columns).
-    Middle: dispersion profile of each gap (32-column binned medians, as in the fit) and the model at the same rows.
-    Bottom: V-groove block gap residuals (exposure - model) on the detector, median per row in 32-column bins.
+    Middle: dispersion profile of each gap (fit points, clipped points excluded) and the model at the same rows.
+    Bottom: residuals (exposure - model) of the fit points on the detector [counts / s], over the flat field.
     '''
     rows, cols = image.shape
     row_idx, col_idx = np.arange(rows), np.arange(cols)
@@ -818,7 +826,7 @@ def scattered_light_plot(work, image, gap, model):
     fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 13), gridspec_kw={'hspace': 0.55})
 
     # Across the slit
-    ax1.plot(row_idx, np.nanmedian(image[:, centre], axis=1), color='grey', lw=0.5, label='frame')
+    ax1.plot(row_idx, np.nanmedian(image[:, centre], axis=1), color='grey', lw=0.5)
     ax1.scatter(row_idx[gap_rows], np.nanmedian(gap_image[gap_rows, centre], axis=1), s=6, color='black', zorder=3, label='gap pixels')
     ax1.plot(row_idx, np.median(model[:, centre], axis=1), color=model_color, lw=1.5, zorder=4, label='scattered-light model')
     ax1.set_ylim(min(0., np.min(model[:, centre])), 4 * np.max(model[:, centre]))
@@ -831,42 +839,39 @@ def scattered_light_plot(work, image, gap, model):
     r = np.flatnonzero(gap.mean(axis=1) >= 0.1)
     gap_id = np.cumsum(np.r_[0, np.diff(r) > 1])
     n_gaps = gap_id.max() + 1 if r.size else 0
-    bin_w = 32
+    # Points in the fit (clipped points excluded)
+    used = points['used']
+    pr, pc, pv = points['row'][used], points['col'][used], points['value'][used]
+    curves = []
     for k in range(n_gaps):
         g_rows = r[gap_id == k]
         color = plt.cm.rainbow(k / max(n_gaps - 1, 1))
-        # Binned medians, as in the fit
-        bc, bv = [], []
-        for c0 in range(0, cols, bin_w):
-            g = gap[g_rows, c0:c0 + bin_w]
-            use = g.sum(axis=1) >= bin_w // 2
-            if not use.any():
-                continue
-            v = np.nanmedian(np.where(g[use], image[g_rows[use], c0:c0 + bin_w], np.nan), axis=1)
-            bc.append(c0 + 0.5 * (g.shape[1] - 1))
-            bv.append(np.median(v))
+        in_gap = (pr >= g_rows[0]) & (pr <= g_rows[-1])
         # Model where the gap has pixels
         fit = np.where(gap[g_rows].any(axis=0), np.median(model[g_rows], axis=0), np.nan)
-        ax2.scatter(bc, bv, s=12, color=color, alpha=0.3, edgecolors='none')
+        ax2.scatter(pc[in_gap], pv[in_gap], s=12, color=color, alpha=0.4, edgecolors='none')
         ax2.plot(col_idx, fit, color=color, lw=1.5, label='rows {0}-{1}'.format(g_rows[0], g_rows[-1]))
+        curves.append(fit)
+    if curves:
+        lo, hi = np.nanmin(curves), np.nanmax(curves)
+        ax2.set_ylim(lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo))
     ax2.set_xlabel('column [pixel]', fontsize=15, labelpad=15)
     ax2.set_ylabel('counts / s', fontsize=15, labelpad=15)
-    ax2.set_title('dispersion profile per gap (32-column medians: dots, model: lines)', fontsize=15, pad=15)
+    ax2.set_title('dispersion profile per gap (median over every 32 columns)', fontsize=15, pad=15)
     ax2.legend(fontsize=9, loc='upper left', bbox_to_anchor=(1.01, 1.0))
 
-    # Residual on the detector: median per row in 32-column bins, as a percentage of the model
-    pr, pc, pv = [], [], []
-    for c0 in range(0, cols, bin_w):
-        g = gap[:, c0:c0 + bin_w]
-        use = g.sum(axis=1) >= bin_w // 2
-        resid = np.nanmedian(np.where(g[use], image[use, c0:c0 + bin_w] - model[use, c0:c0 + bin_w], np.nan), axis=1)
-        pv.append(100 * resid / np.median(model[use, c0:c0 + bin_w], axis=1))
-        pr.append(np.flatnonzero(use))
-        pc.append(np.full(use.sum(), c0 + 0.5 * (g.shape[1] - 1)))
-    pr, pc, pv = np.concatenate(pr), np.concatenate(pc), np.concatenate(pv)
-    sc = ax3.scatter(pc, pr, c=pv, s=4, marker='s', cmap='coolwarm', vmin=-20, vmax=20)
+    # Residual of the fit points on the detector [counts / s]
+    resid = pv - model[np.round(pr).astype(int), np.round(pc).astype(int)]
+    # Flat field underneath
+    if work['flat']['reference'] is not None:
+        with fits.open(work['flat']['reference'], mode='readonly') as fltlist:
+            flt = fltlist[SCI].data
+        vmin, vmax = np.nanpercentile(flt[4:-4, 4:-4], [1, 99])
+        ax3.imshow(flt, origin='lower', cmap='Greys_r', vmin=vmin, vmax=vmax, extent=[0, cols, 0, rows], aspect='auto', alpha=0.35)
+    lim = np.nanpercentile(np.abs(resid), 99) if np.isfinite(resid).any() else 0.01
+    sc = ax3.scatter(pc, pr, c=resid, s=10, marker='o', cmap='berlin', vmin=-lim, vmax=lim)
     cb = fig.colorbar(sc, ax=ax3, pad=0.02)
-    cb.set_label('residual [% of model]', fontsize=12, labelpad=12)
+    cb.set_label('residual [counts / s]', fontsize=12, labelpad=12)
     # Pad the limits so the slit-end rows are visible
     ax3.set_xlim(-0.02 * cols, 1.02 * cols)
     ax3.set_ylim(-0.04 * rows, 1.04 * rows)
@@ -1675,7 +1680,7 @@ def rectify_fibres(traces, fibres, ws, wf, work, log, sky_offsets=None):
     # Native unusable pixels: skipped by the extraction (zero flux) or without good pixels
     unusable = {fibre_id: orient_fibre_flux((f == 0) | (work['good_pixels'][fibre_id] == 0)) for fibre_id, f in fibres.items()}
     # Rectify fibres (with fibre offsets)
-    positions = rectify(traces, fibres, ws, wf, work, sky_offsets=sky_offsets)
+    positions, flats = rectify(traces, fibres, ws, wf, work, sky_offsets=sky_offsets)
 
     # Resample good pixels and variance with the same wavelengths as the flux
     for fibre_id, pos in positions.items():
@@ -1691,18 +1696,130 @@ def rectify_fibres(traces, fibres, ws, wf, work, log, sky_offsets=None):
         gp = (1 - t) * gp[i0] + t * gp[i1]
         with np.errstate(invalid='ignore'):
             var = (1 - t) ** 2 * var[i0] + t ** 2 * var[i1]
+        # Flat-field the variance; unusable where the fibre flat is flagged or invalid
+        if flats:
+            ff = flats[fibre_id]
+            bad |= ~np.isfinite(ff) | ~(ff > 0)
+            with np.errstate(invalid='ignore'):
+                var = var / ff ** 2
         work['good_pixels'][fibre_id] = np.where(bad, 0., gp)
         work['variances'][fibre_id] = np.where(bad | ~np.isfinite(var), np.inf, var)
 
+    if flats:
+        # Fibre throughput relative to the superflat
+        throughput = np.array([np.nanmedian(ff) for ff in flats.values()])
+        n_unusable = sum(int(np.sum(~np.isfinite(ff) & np.isfinite(work['superflat']))) for ff in flats.values())
+        # Add message to log
+        msg = '   - superflat: fibre throughput 16-84%: {0:.3f}-{1:.3f}, {2} fibre flat pixels unusable'
+        log.message(msg.format(*np.nanpercentile(throughput, [16, 84]), n_unusable), with_header=False)
+        superflat_plot(work, work['superflat'], work['superflat_smooth'], throughput,np.array([traces[fid]['type'] == 'sky' for fid in flats.keys()]))
+
+        # Flat-fielding diagnostics for the brightest object-bundle fibres
+        if work['output'].get('plot_flat_response'):
+            n_diagnostic_fibers = 10
+            obj_ids = [fid for fid in fibres.keys() if traces[fid].get('type', 'object') != 'sky']
+            brightness = {fid: np.nanmedian(np.where(fibres[fid] > 0, fibres[fid], np.nan)) for fid in obj_ids}
+            diagnostic_ids = sorted(brightness, key=lambda fid: brightness[fid] if np.isfinite(brightness[fid]) else -np.inf)[-n_diagnostic_fibers:]
+            log.message('   - diagnostic plots for flat-fielding', with_header=False)
+            for fid in diagnostic_ids:
+                ff = flats[fid]
+                flux_before = np.where(np.isfinite(ff) & (ff > 0), fibres[fid] * ff, fibres[fid])
+                plot_flat_fielding(work, fid, traces[fid].get('type', 'object'), work['we'], ff, flux_before, fibres[fid],
+                                   work['variances'][fid], work['good_pixels'][fid])
+
     return sky_offsets
+
+# ---------------------------------------------------------------------------- #
+def fibre_flats(positions, traces, work):
+# ---------------------------------------------------------------------------- #
+    '''
+    Fibre flats on the wavelength array: each fibre's extracted flat relative to the smoothed superflat (median
+    object-bundle fibre flat; the lamp illuminates the sky bundle differently). The smoothing leaves the fine structure
+    of the common response to the flat and only its smooth part to flux calibration.
+    Returns the fibre flats dictionary, the superflat and the smoothed superflat.
+    '''
+    # Rectify each fibre's extracted flat with the native pixel positions of its flux
+    flats = {}
+    for fibre_id, pos in positions.items():
+        flat = orient_fibre_flux(work['flat_spectra'][fibre_id]).astype(float)
+        flat[flat <= 0] = np.nan
+        # Neighbouring native pixels and interpolation weight
+        i0 = np.clip(np.floor(pos).astype(int), 0, flat.size - 1)
+        i1 = np.clip(i0 + 1, 0, flat.size - 1)
+        t = pos - i0
+        flat = np.where(t > 0, (1 - t) * flat[i0] + t * flat[i1], flat[i0])
+        flats[fibre_id] = np.where(pos < 0, np.nan, flat)
+
+    # Superflat: median object-bundle fibre flat at each wavelength
+    superflat = np.nanmedian(np.array([flat for fibre_id, flat in flats.items() if traces[fibre_id]['type'] != 'sky']), axis=0)
+
+    # Smoothed superflat, where the superflat is defined
+    covered = np.isfinite(superflat)
+    superflat_smooth = np.full_like(superflat, np.nan)
+    superflat_smooth[covered] = make_smoothing_spline(work['we'][covered], superflat[covered], lam=SUPERFLAT_LAM)(work['we'][covered])
+
+    # Fibre flats: each fibre's flat relative to the smoothed superflat
+    flats_rel = {fibre_id: flat / superflat_smooth for fibre_id, flat in flats.items()}
+
+    return flats_rel, superflat, superflat_smooth
+
+# ---------------------------------------------------------------------------- #
+def superflat_plot(work, superflat, superflat_smooth, throughput, sky_mask):
+# ---------------------------------------------------------------------------- #
+    '''
+    Top: superflat, the median object-bundle fibre flat at each wavelength, and its smoothing spline.
+    Middle: residual of the median from the smoothing spline [%].
+    Bottom: fibre throughput, the median of each fibre flat relative to the smoothed superflat.
+    '''
+    fig = plt.figure(figsize=(10, 9.5))
+    outer = grid.GridSpec(2, 1, figure=fig, height_ratios=[4, 3], hspace=0.45)
+    inner = grid.GridSpecFromSubplotSpec(2, 1, subplot_spec=outer[0], height_ratios=[3, 1], hspace=0)
+    ax1 = fig.add_subplot(inner[0])
+    axr = fig.add_subplot(inner[1], sharex=ax1)
+    ax2 = fig.add_subplot(outer[1])
+
+    ax1.plot(work['we'], superflat, color='grey', lw=0.6, label=r'$\mathrm{median}_{fib}\,(F_{fib}(\lambda))$')
+    ax1.plot(work['we'], superflat_smooth, color='black', lw=1.5, label=r'smoothed: $S(\lambda)$')
+    covered = np.flatnonzero(np.isfinite(superflat))
+    ax1.set_xlim(work['we'][covered[0]], work['we'][covered[-1]])
+    ax1.set_ylabel('counts / s', fontsize=15, labelpad=15)
+    ax1.set_title(r'superflat: $S(\lambda)$ = smoothed $\mathrm{median}_{fib}\,(F_{fib}(\lambda))$', fontsize=15, pad=15)
+    ax1.legend(fontsize=11, loc='lower right')
+    plt.setp(ax1.get_xticklabels(), visible=False)
+
+    # Residual from the smoothing spline: the fine structure the fibre flats correct
+    resid = 100 * (superflat / superflat_smooth - 1)
+    axr.plot(work['we'], resid, color='black', lw=0.6)
+    axr.axhline(0, color='grey', lw=0.8, ls='dashed')
+    lim = np.nanpercentile(np.abs(resid), 99)
+    axr.set_ylim(-1.2 * lim, 1.2 * lim)
+    axr.set_ylabel(r'resid. [%]', fontsize=12, labelpad=15)
+    axr.set_xlabel(r'Wavelength [$\AA$]', fontsize=15, labelpad=15)
+
+    fib = np.arange(1, throughput.size + 1)
+    ax2.scatter(fib[~sky_mask], throughput[~sky_mask], s=10, color='#5f506b', label='object bundle')
+    ax2.scatter(fib[sky_mask], throughput[sky_mask], s=10, color='#b8c0ff', label='sky bundle')
+    ax2.axhline(1, color='grey', lw=0.8, ls='dashed')
+    ax2.set_xlabel('fiber #', fontsize=15, labelpad=15)
+    ax2.set_ylabel('relative throughput', fontsize=15, labelpad=15)
+    ax2.set_title(r'median fiber throughput: $\mathrm{median}_{\lambda}\,(F_{fib}(\lambda) / S(\lambda))$', fontsize=15, pad=15)
+    ax2.legend(fontsize=11, loc='upper right')
+
+    plot_dir = get_plot_dir(work, 'superflat')
+    png_file = '{0}_superflat.png'.format(work['file'])
+    fig.savefig(os.path.join(plot_dir, png_file), dpi=180, format='png', bbox_inches='tight')
+    plt.close(fig)
+
+    return
 
 # ---------------------------------------------------------------------------- #
 def rectify(traces, fibres, ws, wf, work, sky_offsets=None):
 # ---------------------------------------------------------------------------- #
     '''
     Interpolate each fibre onto the wavelength array: arc wavelength solution with the fibre's zero point and arc
-    fibre offset, plus its skyline offset linear in wavelength about the band centre, when given.
-    Returns each fibre's native pixel position of every wavelength array pixel.
+    fibre offset, plus its skyline offset linear in wavelength about the band centre, when given. Each fibre is then
+    divided by its fibre flat, when extracted flats are set.
+    Returns each fibre's native pixel position of every wavelength array pixel, and the fibre flats (empty if none).
     '''
 
     # Set zero points fit
@@ -1756,7 +1873,15 @@ def rectify(traces, fibres, ws, wf, work, sky_offsets=None):
         # Native pixel position of each wavelength array pixel (-1 outside the fibre's wavelengths)
         positions[fibre_id] = np.interp(work['we'], w, np.arange(w.size, dtype=float), left=-1., right=-1.)
 
-    return positions
+    # Flat-field each fibre with its fibre flat (relative to the superflat)
+    flats = {}
+    if work.get('flat_spectra'):
+        flats, work['superflat'], work['superflat_smooth'] = fibre_flats(positions, traces, work)
+        for fibre_id, ff in flats.items():
+            ok = np.isfinite(ff) & (ff > 0)
+            fibres[fibre_id] = np.where(ok, fibres[fibre_id] / np.where(ok, ff, 1.), fibres[fibre_id])
+
+    return positions, flats
 
 # ---------------------------------------------------------------------------- #
 def set_fibre_offsets(fibres, w_refs, half_widths, work):

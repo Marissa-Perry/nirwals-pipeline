@@ -7,3 +7,4 @@ from .saltifu import trace_fibres
 from .saltifu import realign_fibre_identities
 from .saltifu import extract_fibres
 from .saltifu import get_plot_dir
+from .saltifu import plot_flat_fielding

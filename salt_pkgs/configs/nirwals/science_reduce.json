@@ -179,7 +179,7 @@
         "notes": [
             "a. type = 'none' | 'flat';",
             "b. none: no flat correction applied;",
-            "c. flat: divide by combined flat image;",
+            "c. flat: after rectification, divide each fibre by its flat relative to the median fibre flat (superflat);",
             "d. blank will be treated as 'none';",
             "e. type for 'sky' and 'science' MUST be the same"
         ]

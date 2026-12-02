@@ -521,7 +521,7 @@ def renormalize_good_pixels(arr, good_count, expected_count, valid):
     return out
 
 # ---------------------------------------------------------------------------- #
-def extract_fibre_optimal(sci, gpm, flt, gain, read_noise, aperture_weight, dark_rate, scatter, exptime, apply_flat_response, n_sigma, n_iter, min_frac_use):
+def extract_fibre_optimal(sci, gpm, flt, gain, read_noise, aperture_weight, dark_rate, scatter, exptime, n_sigma, n_iter, min_frac_use):
 # ---------------------------------------------------------------------------- #
     '''
     Horne 1986 optimal extraction method.
@@ -596,47 +596,18 @@ def extract_fibre_optimal(sci, gpm, flt, gain, read_noise, aperture_weight, dark
     F[frac_use < min_frac_use] = 0.0
     var[frac_use < min_frac_use] = np.inf
 
-    if apply_flat_response:
-        # same sum as P's normalisation (these cancel out in flat fielding)
-        flt_col_sums = flt_ap.sum(axis=0)
-        finite_positive = flt_col_sums[flt_col_sums > 0]
-        # exclude non-physical values
-        valid_vals = 20 * np.median(finite_positive) if finite_positive.size else np.inf
-        valid = (flt_col_sums > 0) & (flt_col_sums < valid_vals)
-        flt_norm = np.nanmedian(flt_col_sums[valid]) if valid.any() else 1.0
-        response = np.ones_like(flt_col_sums)
-        response[valid] = flt_col_sums[valid] / flt_norm
-        good_resp = response != 0
-        # flat-field the extracted flux and variance
-        F[good_resp] /= response[good_resp]
-        var[good_resp] /= response[good_resp]**2
-
     F[~np.isfinite(F)] = 0.0
     var[~np.isfinite(var)] = np.inf
     return F, var
 
 # ---------------------------------------------------------------------------- #
-def extract_fibre_boxcar(sciarr, gpmarr, fltarr, min_frac_use):
+def extract_fibre_boxcar(sciarr, gpmarr, min_frac_use):
 # ---------------------------------------------------------------------------- #
     '''
-    Boxcar extraction with flat-fielding and good-pixel renormalization.
+    Boxcar extraction with good-pixel renormalization.
     Secondary extraction option.
     '''
     non_nan = ~np.isnan(sciarr)
-
-    # flat-field extracted spectra
-    # Check flat field image array
-    if fltarr is not None:
-        finite_positive = fltarr[fltarr > 0]
-        # exclude non-physical values
-        valid_vals = 20 * np.median(finite_positive) if finite_positive.size else np.inf
-        valid = (fltarr > 0) & (fltarr < valid_vals)
-        flt_norm = np.nanmedian(fltarr[valid]) if valid.any() else 1.0
-        response = np.ones_like(fltarr)
-        response[valid] = fltarr[valid] / flt_norm
-        mask = non_nan & (response != 0)
-        # flat-field extracted spectra
-        sciarr[mask] /= response[mask]
 
     # Renormalize by number of good pixels per wavelength bin
     valid = non_nan * (gpmarr != 0)
@@ -693,70 +664,46 @@ def plot_fibre_extraction(work, id, fibre_type, spectrum, gpm_per_col, variance=
     plt.close(fig)
 
 # ---------------------------------------------------------------------------- #
-def plot_flat_fielding(work, id, fibre_type, flt_2D, aperture_weight, flux, variance, gpm_per_col):
+def plot_flat_fielding(work, id, fibre_type, wave, fibre_flat, flux_before, flux_after, variance, gpm_per_col):
 # ---------------------------------------------------------------------------- #
     '''
-    Top: median normalized extracted flat
-    Middle: extracted vs. flat fielded flux
-    Bottom: good-pixel count per column
+    Top: fibre flat (fibre flat relative to the superflat), unusable pixels marked
+    Middle: rectified flux before vs. after flat-fielding
+    Bottom: good-pixel count
     '''
-    apply_flat_response = work['flat']['type'][work['exp_type']] == 'flat'
-
-    flt_ap = flt_2D * aperture_weight
-    flt_col_sums = flt_ap.sum(axis=0)
-    cols = np.arange(flt_col_sums.shape[0])
-
     fig, (axT, axR, axG) = plt.subplots(3, 1, figsize=(10, 6.5), sharex=True, gridspec_kw={'height_ratios': [3, 3, 1], 'hspace': 0.0})
 
     bundle = 'sky-bundle' if fibre_type == 'sky' else 'object-bundle'
     axT.set_title(f'fiber #{id} ({bundle})', fontsize=15, pad=15)
 
-    if apply_flat_response:
-        finite_positive = flt_col_sums[flt_col_sums > 0]
-        # exclude non-physical values
-        valid_vals = 20 * np.median(finite_positive) if finite_positive.size else np.inf
-        valid = (flt_col_sums > 0) & (flt_col_sums < valid_vals)
-        flt_norm = np.nanmedian(flt_col_sums[valid]) if valid.any() else 1.0
-        response = np.ones_like(flt_col_sums)
-        response[valid] = flt_col_sums[valid] / flt_norm
-
-        axT.step(cols, response, where='mid', lw=0.5, color='black', label='extracted flat')
-        # axT.axhline(1, color='red', alpha=0.9, lw=1.0, ls='dashed')
-        axT.set_ylabel('median-norm flat', fontsize=12, labelpad=12)
-        axT.set_ylim(0.5, 1.5)
-    else:
-        axT.step(cols, flt_col_sums, where='mid', lw=0.5, color='black', label='extracted flat')
-        axT.set_ylabel('flat [counts / s]', fontsize=12, labelpad=12)
-        ymin, ymax = axT.get_ylim()
-        axT.set_ylim(ymin, ymax + 0.2 * (ymax - ymin))
-
-    for i, amp_edge in enumerate(AMP_BOUNDARIES):
-        axT.axvline(amp_edge, color='grey', alpha=0.4, ls='dotted', lw=0.8, label='amp boundary' if i == 0 else None)
+    # Fibre flat, unusable pixels (within its wavelength coverage) at the median level
+    covered = np.flatnonzero(np.isfinite(fibre_flat))
+    unusable = ~np.isfinite(fibre_flat) & (np.arange(wave.size) >= covered[0]) & (np.arange(wave.size) <= covered[-1])
+    axT.step(wave, fibre_flat, where='mid', lw=0.5, color='black', label='fibre flat')
+    axT.scatter(wave[unusable], np.full(unusable.sum(), np.nanmedian(fibre_flat)), s=8, marker='x', color='red', label='unusable')
+    axT.set_ylabel('fibre flat', fontsize=15, labelpad=15)
+    lo, hi = np.nanpercentile(fibre_flat, [1, 99])
+    axT.set_ylim(lo - 0.2 * (hi - lo), hi + 0.2 * (hi - lo))
     axT.legend(fontsize=10, loc='upper right')
     plt.setp(axT.get_xticklabels(), visible=False)
 
     sigma = np.sqrt(np.where(np.isfinite(variance) & (variance > 0), variance, np.nan))
-    axR.fill_between(cols, flux - sigma, flux + sigma, step='mid', color='grey', alpha=0.4)
-    if apply_flat_response:
-        extracted = flux * response   # before dividing by the flat
-        axR.step(cols, extracted, where='mid', lw=0.8, color='orange', alpha=0.6, zorder=1, label='extracted')
-        axR.step(cols, flux, where='mid', lw=0.8, color='blue', alpha=0.5, zorder=2, label='flat-fielded')
-        ylim_ref = extracted
-    else:
-        axR.step(cols, flux, where='mid', lw=0.8, color='blue', alpha=0.5, zorder=2, label='extracted')
-        ylim_ref = flux
-    axR.set_ylabel('science [counts / s]', fontsize=12, labelpad=12)
-    finite_ref = ylim_ref[np.isfinite(ylim_ref)]
-    if finite_ref.size:
-        axR.set_ylim(-2, np.nanpercentile(finite_ref, 99.9))
+    axR.fill_between(wave, flux_after - sigma, flux_after + sigma, step='mid', color='grey', alpha=0.4)
+    axR.step(wave, flux_before, where='mid', lw=0.8, color='orange', alpha=0.6, zorder=1, label='extracted')
+    axR.step(wave, flux_after, where='mid', lw=0.8, color='blue', alpha=0.5, zorder=2, label='flat-fielded')
+    axR.set_ylabel('counts / s', fontsize=15, labelpad=15)
+    finite = np.concatenate([flux_before[np.isfinite(flux_before)], flux_after[np.isfinite(flux_after)]])
+    if finite.size:
+        lo, hi = np.nanpercentile(finite, [1, 99.9])
+        axR.set_ylim(min(lo, 0.), hi)
     axR.legend(fontsize=10, loc='upper right')
     plt.setp(axR.get_xticklabels(), visible=False)
 
-    axG.fill_between(cols, 0, gpm_per_col, step='mid', color='grey', alpha=0.6)
-    axG.set_ylim(0, gpm_per_col.max() + 1)
+    axG.fill_between(wave, 0, gpm_per_col, step='mid', color='grey', alpha=0.6)
+    axG.set_ylim(0, np.nanmax(gpm_per_col) + 1)
     axG.set_ylabel('# good pixels', fontsize=8, labelpad=15)
-    axG.set_xlabel('wavelength column', fontsize=12, labelpad=10)
-    axG.set_xlim(cols[0], cols[-1])
+    axG.set_xlabel(r'Wavelength [$\AA$]', fontsize=15, labelpad=15)
+    axG.set_xlim(wave[0], wave[-1])
 
     plot_dir = get_plot_dir(work, 'extracted_spectra')
     out_file = os.path.join(plot_dir, '{0}_flat_response_fibre{1}.png'.format(work['file'], id))
@@ -774,12 +721,13 @@ def extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain
       'optimal' : Horne 1986 inverse-variance weighted extraction (default).
       'boxcar'  : sum within aperture with good-pixel renormalization.
 
-    Returns (fibres, good_pixels, variances)
+    Returns (fibres, good_pixels, variances, flat_spectra); flat_spectra holds each fibre's flat, extracted like the
+    science, when flat-fielding applies (empty otherwise).
     '''
     # Set extraction method (default optimal)
     method = work.get('extract_method', 'optimal')
     flat_type = work['flat']['type'][work['exp_type']]
-    apply_flat_response = flat_type == 'flat'
+    apply_flat_response = flat_type == 'flat' and flt is not None
     n_sigma = work['extract']['n_sigma']
     n_iter = work['extract']['n_iter']
     min_frac_use = work['extract']['min_frac_use']
@@ -801,8 +749,8 @@ def extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain
     # log.message(' - extract fibres: method = {0}'.format(method), with_header=False)
     print(' - extract fibres: method = {0}'.format(method))
 
-    # Initialise extracted fibres, good pixels, and variance dictionaries
-    fibres, good_pixels, variances = {}, {}, {}
+    # Initialise extracted fibres, good pixels, variance, and flat dictionaries
+    fibres, good_pixels, variances, flat_spectra = {}, {}, {}, {}
 
     # Loop for fibre traces...
     for id, fibre in traces.items():
@@ -818,14 +766,14 @@ def extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain
             # Collapse science (gpm applied) over the oversampled aperture
             sciarr = set_fibre_array(sci, r_min, r_max, valid, work)
 
-            fltarr = None
-            if apply_flat_response and flt is not None:
-                # Extract fibre flat field array
-                fltarr = set_fibre_array(flt, r_min, r_max, valid, work)
-
             # Add fibre flux to extracted fibres dictionary
-            fibres[id] = extract_fibre_boxcar(sciarr, gpmarr, fltarr, min_frac_use)
+            fibres[id] = extract_fibre_boxcar(sciarr, gpmarr, min_frac_use)
             variances[id] = np.full(fibres[id].shape, np.inf, dtype=np.float32)
+
+            if apply_flat_response:
+                # Extract fibre flat with the same renormalization
+                fltarr = set_fibre_array(flt, r_min, r_max, valid, work)
+                flat_spectra[id] = extract_fibre_boxcar(fltarr, gpmarr, min_frac_use)
 
         # =========================== OPTIMAL ==========================
         elif method == 'optimal':
@@ -843,35 +791,27 @@ def extract_fibres(sci, sci_unmasked, gpm, flt, dark_rate, scatter, traces, gain
             scatter_2D = scatter[r_min:r_max, :].copy()
 
             # Add fibre flux to extracted fibres dictionary
-            fibres[id], variances[id] = extract_fibre_optimal(sci_2D, gpm_2D, flt_2D, gain, read_noise, aperture_weight, dark_2D, scatter_2D, exptime, apply_flat_response, n_sigma, n_iter, min_frac_use)
+            fibres[id], variances[id] = extract_fibre_optimal(sci_2D, gpm_2D, flt_2D, gain, read_noise, aperture_weight, dark_2D, scatter_2D, exptime, n_sigma, n_iter, min_frac_use)
+
+            if apply_flat_response:
+                # Extract fibre flat: masked aperture sum, the profile normalization
+                flat_spectra[id] = set_fibre_array(flt, r_min, r_max, valid, work)
 
         # Store good-pixel count for this fibre
         good_pixels[id] = gpmarr
 
     # diagnostic plots for the brightest object-bundle fibres
-    if work['output'].get('plot_fibre_extraction') or work['output'].get('plot_flat_response'):
+    if work['output'].get('plot_fibre_extraction'):
         n_diagnostic_fibers = 10
         obj_ids = [id for id, fibre in traces.items() if fibre.get('type', 'object') != 'sky']
         brightness = {id: np.nanmedian(np.where(fibres[id] > 0, fibres[id], np.nan)) for id in obj_ids}
         diagnostic_ids = sorted(brightness, key=lambda id: brightness[id] if np.isfinite(brightness[id]) else -np.inf)[-n_diagnostic_fibers:]
 
-        if work['output'].get('plot_fibre_extraction'):
-            log.message('   - diagnostic plots for fibre extraction', with_header=False)
-            for id in diagnostic_ids:
-                plot_fibre_extraction(work, id, traces[id].get('type', 'object'), fibres[id], good_pixels[id], variance=variances[id])
+        log.message('   - diagnostic plots for fibre extraction', with_header=False)
+        for id in diagnostic_ids:
+            plot_fibre_extraction(work, id, traces[id].get('type', 'object'), fibres[id], good_pixels[id], variance=variances[id])
 
-        if work['output'].get('plot_flat_response') and method == 'optimal':
-            log.message('   - diagnostic plots for flat-fielding', with_header=False)
-            for id in diagnostic_ids:
-                r_min, r_max, valid = set_fibre(traces[id], work)
-                n_rows = r_max - r_min
-                n_sub_rows = work['row_repeat']
-                n_cols = valid.shape[-1]
-                aperture_weight = valid.reshape(n_rows, n_sub_rows, n_cols).mean(axis=1)
-                flt_2D = flt[r_min:r_max, :]
-                plot_flat_fielding(work, id, traces[id].get('type', 'object'), flt_2D, aperture_weight, fibres[id], variances[id], good_pixels[id])
-
-    return fibres, good_pixels, variances
+    return fibres, good_pixels, variances, flat_spectra
 
 # ---------------------------------------------------------------------------- #
 def set_fibre(fibre, work):
