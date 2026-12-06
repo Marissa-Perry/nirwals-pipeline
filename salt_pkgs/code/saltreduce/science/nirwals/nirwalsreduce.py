@@ -53,6 +53,8 @@ from ...primary.primary_reductions import set_dark_file
 from ...spectroscopy.ifu import extract_fibres
 from ...spectroscopy.ifu import get_plot_dir
 from ...spectroscopy.ifu import plot_flat_fielding
+from ...spectroscopy.ifu import set_fibre
+from ...spectroscopy.ifu import set_fibre_array
 # - spectroscopy.spectrograph
 from ...spectroscopy.spectrograph import set_spectrograph
 # - spectroscopy.spectrum
@@ -90,8 +92,8 @@ OBSDATE = '{0}/{1}'
 DEC = 8
 # Default kernel to convolve arrays
 KERN = [0, -1, -2, -3, -2, -1, 0, 1, 2, 3, 2, 1, 0]
-# Superflat smoothing spline, as the flux-calibration throughput spline (post_reduction_processing)
-SUPERFLAT_LAM = 20000
+# Superflat smoothing spline: keeps only the broad lamp shape, so ~100 A response features (e.g. filter) are flat-fielded
+SUPERFLAT_LAM = 2e7
 
 # ---------------------------------------------------------------------------- #
 def reduce_data(obs_date, log_file, **kwargs):
@@ -690,6 +692,12 @@ def extract_fibres_from_image(hdu, traces, work, log):
         # Add message to log
         msg = ' - subtract scattered light (flat): median {0:.1f} counts/s/px'.format(np.median(flt_scatter))
         log.message(msg, with_header=False)
+        # Flat with bad pixels interpolated along each row: superflat free of bad-pixel losses
+        flt_filled = flt.copy()
+        cols = np.arange(flt.shape[1])
+        for r in np.flatnonzero(((gpm == 0).any(axis=1)) & ((gpm != 0).sum(axis=1) > 1)):
+            good = gpm[r] != 0
+            flt_filled[r, ~good] = np.interp(cols[~good], cols[good], flt[r, good])
         # Set flat field with gpm applied
         flt *= gpm
 
@@ -719,6 +727,8 @@ def extract_fibres_from_image(hdu, traces, work, log):
     work['good_pixels'] = good_pixels
     work['variances'] = variances
     work['flat_spectra'] = flat_spectra
+    # Bad-pixel-filled flat over the same apertures, for the superflat
+    work['flat_spectra_filled'] = {fid: set_fibre_array(flt_filled, *set_fibre(traces[fid], work), work) for fid in flat_spectra}
 
     # Check if debug
     if work['debug']:
@@ -1735,23 +1745,29 @@ def fibre_flats(positions, traces, work):
     '''
     Fibre flats on the wavelength array: each fibre's extracted flat relative to the smoothed superflat (median
     object-bundle fibre flat; the lamp illuminates the sky bundle differently). The smoothing leaves the fine structure
-    of the common response to the flat and only its smooth part to flux calibration.
+    of the common response to the flat and only its smooth part to flux calibration. The superflat is built from the
+    bad-pixel-filled flats, so it carries no bad-pixel losses; the fibre flats keep them, as the science does.
     Returns the fibre flats dictionary, the superflat and the smoothed superflat.
     '''
-    # Rectify each fibre's extracted flat with the native pixel positions of its flux
-    flats = {}
-    for fibre_id, pos in positions.items():
-        flat = orient_fibre_flux(work['flat_spectra'][fibre_id]).astype(float)
-        flat[flat <= 0] = np.nan
-        # Neighbouring native pixels and interpolation weight
-        i0 = np.clip(np.floor(pos).astype(int), 0, flat.size - 1)
-        i1 = np.clip(i0 + 1, 0, flat.size - 1)
-        t = pos - i0
-        flat = np.where(t > 0, (1 - t) * flat[i0] + t * flat[i1], flat[i0])
-        flats[fibre_id] = np.where(pos < 0, np.nan, flat)
+    def rectify_flats(spectra):
+        # Rectify each fibre's extracted flat with the native pixel positions of its flux
+        out = {}
+        for fibre_id, pos in positions.items():
+            flat = orient_fibre_flux(spectra[fibre_id]).astype(float)
+            flat[flat <= 0] = np.nan
+            # Neighbouring native pixels and interpolation weight
+            i0 = np.clip(np.floor(pos).astype(int), 0, flat.size - 1)
+            i1 = np.clip(i0 + 1, 0, flat.size - 1)
+            t = pos - i0
+            flat = np.where(t > 0, (1 - t) * flat[i0] + t * flat[i1], flat[i0])
+            out[fibre_id] = np.where(pos < 0, np.nan, flat)
+        return out
+
+    flats = rectify_flats(work['flat_spectra'])
+    flats_filled = rectify_flats(work['flat_spectra_filled'])
 
     # Superflat: median object-bundle fibre flat at each wavelength
-    superflat = np.nanmedian(np.array([flat for fibre_id, flat in flats.items() if traces[fibre_id]['type'] != 'sky']), axis=0)
+    superflat = np.nanmedian(np.array([flat for fibre_id, flat in flats_filled.items() if traces[fibre_id]['type'] != 'sky']), axis=0)
 
     # Smoothed superflat, where the superflat is defined
     covered = np.isfinite(superflat)
