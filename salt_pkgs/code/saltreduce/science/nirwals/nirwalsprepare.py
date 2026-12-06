@@ -551,7 +551,7 @@ def alpha_calibration_diagnostic_plot(dark, med, sig, bpm_thresh_sigma, alpha_as
 
     ax1.axvline(med, color='grey', ls='dotted', lw=1.2)
     ax1.axvspan(med - sig, med + sig, color='grey', alpha=0.3)
-    ax1.text(med + 0.005, 0.062, 'dark-current\nbackground', color='grey', ha='center', fontsize=12)
+    ax1.text(med + 0.005, 0.062, 'dark-current\nbackground', color='grey', ha='center', fontsize=10)
 
     # 16th-84th percentile spread of each measured distribution
     xlim_min, xlim_max = 10**-(2.8), 10**(4.8)   # x-axis limits 
@@ -570,9 +570,9 @@ def alpha_calibration_diagnostic_plot(dark, med, sig, bpm_thresh_sigma, alpha_as
     ax1.scatter(central_values, asym_3_values, s=5, alpha=0.03, color='#ffa55a')
     ax1.scatter(central_values_1, asym_1_values, s=5, alpha=0.05, color='#B9CBC0')
     ax1.axvline(med + bpm_thresh_sigma * sig, color='grey', ls='dashed', lw=1.2)
-    ax1.text(med + bpm_thresh_sigma * sig + 0.3, 0.062, fr'{bpm_thresh_sigma}$\sigma$'+'\n'+'hot pixel', color='grey', ha='center', fontsize=12)
+    ax1.text(med + bpm_thresh_sigma * sig + 0.3, 0.062, fr'{bpm_thresh_sigma}$\sigma$'+'\n'+'hot pixel', color='grey', ha='center', fontsize=10)
     ax1.set_xscale('log')
-    ax1.set_xlabel('pixel value [counts/s]', fontsize=16, labelpad=15)
+    ax1.set_xlabel('central pixel value [counts/s]', fontsize=16, labelpad=15)
     ax1.set_ylabel(r'$\alpha$', fontsize=20, labelpad=15)
     ax1.set_ylim(-0.0001, 0.06)
     ax1.set_xlim(10**-(2.8), 10**(4.8)) 
