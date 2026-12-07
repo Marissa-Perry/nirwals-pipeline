@@ -1,4 +1,4 @@
-name: nirwals_drp
+name: nirwals_science_env
 channels:
   - defaults
   - https://repo.anaconda.com/pkgs/main
