@@ -92,8 +92,8 @@ OBSDATE = '{0}/{1}'
 DEC = 8
 # Default kernel to convolve arrays
 KERN = [0, -1, -2, -3, -2, -1, 0, 1, 2, 3, 2, 1, 0]
-# Superflat smoothing spline: keeps only the broad lamp shape, so ~100 A response features (e.g. filter) are flat-fielded
-SUPERFLAT_LAM = 2e7
+# Superflat smoothing spline: follows the lamp shape on >~200 A scales, so narrower response features (e.g. filter) are flat-fielded
+SUPERFLAT_LAM = 1e6
 
 # ---------------------------------------------------------------------------- #
 def reduce_data(obs_date, log_file, **kwargs):
@@ -1804,12 +1804,12 @@ def superflat_plot(work, superflat, superflat_smooth, throughput, sky_mask):
     plt.setp(ax1.get_xticklabels(), visible=False)
 
     # Residual from the smoothing spline: the fine structure the fibre flats correct
-    resid = 100 * (superflat / superflat_smooth - 1)
-    axr.plot(work['we'], resid, color='black', lw=0.6)
-    axr.axhline(0, color='grey', lw=0.8, ls='dashed')
-    lim = np.nanpercentile(np.abs(resid), 99)
-    axr.set_ylim(-1.2 * lim, 1.2 * lim)
-    axr.set_ylabel(r'resid. [%]', fontsize=12, labelpad=15)
+    ratio = superflat / superflat_smooth
+    axr.plot(work['we'], ratio, color='black', lw=0.6)
+    axr.axhline(1, color='grey', lw=0.8, ls='dashed')
+    lim = np.nanpercentile(np.abs(ratio - 1), 99)
+    axr.set_ylim(1 - 1.2 * lim, 1 + 1.2 * lim)
+    axr.set_ylabel('ratio', fontsize=12, labelpad=15)
     axr.set_xlabel(r'Wavelength [$\AA$]', fontsize=15, labelpad=15)
 
     fib = np.arange(1, throughput.size + 1)
