@@ -1,4 +1,4 @@
-name: nirwals_science_env
+name: nirwals_pipeline_env
 channels:
   - defaults
   - https://repo.anaconda.com/pkgs/main
