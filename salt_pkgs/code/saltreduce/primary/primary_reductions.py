@@ -32,6 +32,10 @@ PRIMARY = 'PRIMARY'
 SCI = 'SCI'
 EXPTYPE = 'EXPTYPE'
 OBJECT = 'OBJECT'
+LAMPID = 'LAMPID'
+
+# Calibration lamp of flats (any other lamp is an arc)
+FLAT_LAMPS = ('QTH', )
 
 # Darks and flats grouped by EXPTIME
 DARK_GROUP = ('EXPTIME', )
@@ -80,6 +84,24 @@ def read_header_key(hdulist, key, default=None):
             return hdu.header[key]
     return default
 
+def frame_exptype(hdulist, warn=False):
+    """
+    EXPTYPE of a frame, set by its calibration lamp (LAMPID) when a lamp is on:
+    QTH -> 'Flat field', any other lamp -> 'Arc'.
+    """
+    exptype = read_header_key(hdulist, EXPTYPE)
+    lamp = str(read_header_key(hdulist, LAMPID, default='NONE')).strip()
+    if lamp.upper() in ('', 'NONE'):
+        return exptype
+    lamp_exptype = 'Flat field' if lamp.upper() in FLAT_LAMPS else 'Arc'
+    lamp_is_flat = is_flat(lamp_exptype)
+    if lamp_is_flat != is_flat(exptype) or (not lamp_is_flat and not is_arc(exptype, '')):
+        if warn:
+            print(f'   - WARNING: {os.path.basename(hdulist.filename() or "")}: EXPTYPE={exptype} but LAMPID={lamp}; '
+                  f'typed as {lamp_exptype}')
+        return lamp_exptype
+    return exptype
+
 def exposure_number(filename):
     """
     Pull the 4-digit exposure number from a frame name, with or without a
@@ -112,7 +134,7 @@ def group_frames(files, predicate, group_keys):
         if duplicate(f):
             continue
         with fits.open(f) as hdu:
-            exptype = read_header_key(hdu, EXPTYPE)
+            exptype = frame_exptype(hdu)
             if not predicate(exptype):
                 continue
             key = tuple(read_header_key(hdu, k) for k in group_keys)
@@ -180,7 +202,7 @@ def generate_obs_log_fits(obs_date, prefix='dph'):
         name = os.path.basename(path)
         store = name[len(prefix):] if name.startswith(prefix) else name  # pipeline re-adds prefix
         with fits.open(path) as hdu:
-            exptype = read_header_key(hdu, EXPTYPE)
+            exptype = frame_exptype(hdu, warn=True)
             obj = read_header_key(hdu, OBJECT, default='')
             exptypes_seen.add(str(exptype))
             if is_dark(exptype):
@@ -244,7 +266,7 @@ def combine_flats(obs_date):
         if duplicate(f):
             continue
         with fits.open(f) as hdu:
-            exptype = read_header_key(hdu, EXPTYPE)
+            exptype = frame_exptype(hdu)
         if is_flat(exptype):
             flat_files.append(f)
     if not flat_files:
@@ -337,7 +359,7 @@ def dark_subtract_all(obs_date, prefix):
         if duplicate(f):
             continue
         with fits.open(f) as hdu:
-            exptype = read_header_key(hdu, EXPTYPE)
+            exptype = frame_exptype(hdu)
         if is_dark(exptype) or is_flat(exptype):
             continue  # darks aren't subtracted; flats are handled via the master flat
         prddir = product_dir(obs_date)
