@@ -2788,21 +2788,18 @@ def subtract_skycontinuum(sci_cs_image, sci_cf_image, sky_cs_image, sky_cf_image
                 fit_curves = ((sci_cs_image + sci_cf_image)[sky_bundle_mask], (sky_cs_image + sky_cf_image)[sky_bundle_mask],
                               med_sci, med_sky, obj_fit_curve, sky_fit_curve)
 
-                ratio = (obj_fit_curve / sky_fit_curve).astype(np.float32)
-                # outside the valid range the fit extrapolates, unconstrained -- freeze at the nearest valid value
-                blue_idx, red_idx = np.flatnonzero(valid)[[0, -1]]
-                ratio[:blue_idx] = ratio[blue_idx]
-                ratio[red_idx + 1:] = ratio[red_idx]
+                # One temporal scale: the faint sky-bundle continuum can't constrain a wavelength dependence
+                fit_ratio = obj_fit_curve / sky_fit_curve
+                ratio = np.full(xarr.size, np.nanmedian(fit_ratio[valid]), dtype=np.float32)
 
-                # Wavelength ratio times each fibre's skyline scale
+                # Temporal scale times each fibre's skyline scale
                 cont_factor[obj_bundle_mask] = ratio[None, :] * cont_scale[obj_bundle_mask, None]
                 sky_cf_image_scaled[obj_bundle_mask] = sky_cf_image[obj_bundle_mask] * cont_factor[obj_bundle_mask]
 
                 # fit uncertainty on the ratio
                 if obj_fit_err is not None and sky_fit_err is not None:
-                    ratio_err = ratio * np.sqrt((obj_fit_err / obj_fit_curve)**2 + (sky_fit_err / sky_fit_curve)**2)
-                    ratio_err[:blue_idx] = ratio_err[blue_idx]
-                    ratio_err[red_idx + 1:] = ratio_err[red_idx]
+                    fit_ratio_err = fit_ratio * np.sqrt((obj_fit_err / obj_fit_curve)**2 + (sky_fit_err / sky_fit_curve)**2)
+                    ratio_err = np.full(xarr.size, np.nanmedian(fit_ratio_err[valid]), dtype=np.float32)
                     terms['continuum ratio'] = np.zeros_like(sci_cf_image, dtype=np.float32)
                     terms['continuum ratio'][obj_bundle_mask] = (sky_cf_image[obj_bundle_mask] * ratio_err[None, :] * cont_scale[obj_bundle_mask, None])**2
 
@@ -2816,7 +2813,7 @@ def subtract_skycontinuum(sci_cs_image, sci_cf_image, sky_cs_image, sky_cf_image
 
     # Add message to log
     if ratio is not None:
-        msg = '   - sky continuum: scaled by sky-bundle ratio and skyline scale per fibre'
+        msg = '   - sky continuum: scaled by sky-bundle ratio ({0:.3f}) and skyline scale per fibre'.format(ratio[0])
     elif scale_sky_cont:
         msg = '   - sky continuum: sky-bundle model scaled by skyline scale per fibre'
     elif sky == 'sky_bundle':
@@ -2890,10 +2887,7 @@ def sky_subtraction_plots(work, sky, lines, cont, sci_cs_image, sci_cf_image, sk
                                             (sky_cf_image, all_rows, 'sky model: spec-channel fit ({0})'.format(polyorder), 'flux')])]
     if ratio is not None:
         cont_scale_image = ratio[None, :] * cont['cont_scale'][:, None]
-        fit_cfg = work['continuum']['sky_bundle']
-        wave_order = fit_cfg['band_polyorder'][work['band']] if fit_cfg.get('band_polyorder') else fit_cfg['fit']['order']
-        label = 'wavelength (polyorder: {0}) & per-fiber skyline scale'.format(wave_order)
-        steps.append(('object-bundle: temporal & fiber illumination scaling', [(cont_scale_image, obj_bundle_mask, label, 'scale')]))
+        steps.append(('object-bundle: temporal & fiber illumination scaling', [(cont_scale_image, obj_bundle_mask, None, 'scale')]))
     elif sky == 'sky_bundle' and scale_sky_cont:
         steps.append(('object-bundle: fiber illumination scaling', [(cont['cont_scale'][:, None] * np.ones((1, cols)), obj_bundle_mask,
                                                                     'per-fiber skyline scale', 'scale')]))
@@ -2937,11 +2931,11 @@ def sky_continuum_scaling_plot(work, raw_sci_sky_bundle, raw_sky_sky_bundle, med
                                 sci_cf_obj_mean):
 # ---------------------------------------------------------------------------- #
     # Panels in the order the steps are applied
-    fig = plt.figure(figsize=(8, 11))
-    gs = fig.add_gridspec(4, 1, hspace=0.3)
+    fig = plt.figure(figsize=(8, 8.5))
+    gs = fig.add_gridspec(3, 1, hspace=0.3)
     ax1 = fig.add_subplot(gs[0])
-    ax2, ax3, ax4 = (fig.add_subplot(gs[i], sharex=ax1) for i in (1, 2, 3))
-    for ax in (ax1, ax2, ax3):
+    ax2, ax4 = (fig.add_subplot(gs[i], sharex=ax1) for i in (1, 2))
+    for ax in (ax1, ax2):
         plt.setp(ax.get_xticklabels(), visible=False)
 
     wave = work['we']
@@ -2974,10 +2968,8 @@ def sky_continuum_scaling_plot(work, raw_sci_sky_bundle, raw_sky_sky_bundle, med
     ax2.set_ylabel('counts / s', fontsize=14, labelpad=15)
     ax2.set_ylim(min(obj_fit_curve.min(), sky_fit_curve.min())-0.01, max(obj_fit_curve.max(), sky_fit_curve.max())+0.3)
     ax2.set_title('sky-bundle continuum fits', fontsize=15, pad=13)
-
-    ax3.step(wave, ratio, where='mid', color='black', lw=0.8)
-    ax3.set_ylabel('scale factor', fontsize=14, labelpad=15)
-    ax3.set_title('wavelength-dependent scaling', fontsize=15, pad=13)
+    ax2.text(0.98, 0.95, 'scale factor= {0:.3f}'.format(ratio[0]), transform=ax2.transAxes, ha='right', va='top',
+             color='black', fontweight='bold', fontsize=14)
 
     subtracted_sci_cf = sci_cf_obj_mean - sky_cf_obj_mean_scaled
     ax4.axhline(0, color='grey', ls='dashed', lw=0.8)
@@ -2989,7 +2981,7 @@ def sky_continuum_scaling_plot(work, raw_sci_sky_bundle, raw_sky_sky_bundle, med
     ymin, ymax = ax4.get_ylim()
     ax4.set_ylim(ymin, ymax + 0.4 * (ymax - ymin))
     ax4.legend(fontsize=10, loc='upper right', ncol=2)
-    ax4.set_title('object-bundle sky-continuum subtraction', fontsize=15, pad=13)
+    ax4.set_title('object-bundle sky-continuum subtraction (fiber mean)', fontsize=15, pad=13)
     ax4.set_xlabel(r'Wavelength [$\AA$]', fontsize=15, labelpad=15)
     ax4.set_xlim(wave[0], wave[-1])
 
@@ -3041,8 +3033,9 @@ def sky_continuum_2d_plot(work, steps):
             shown = np.where(valid & rows[:, None], image, np.nan)
             mesh = ax.pcolormesh(x_edges, y_edges, shown, cmap=cmap,
                                  vmin=limits[scale][0], vmax=limits[scale][1], rasterized=True)
-            ax.text(0.01, 0.9, label, transform=ax.transAxes, fontsize=10, va='top',
-                    bbox=dict(facecolor='white', alpha=0.8, lw=0))
+            if label:
+                ax.text(0.01, 0.9, label, transform=ax.transAxes, fontsize=10, va='top',
+                        bbox=dict(facecolor='white', alpha=0.8, lw=0))
             cax = make_axes_locatable(ax).append_axes('right', size='2.5%', pad=0.1)
             cb = plt.colorbar(mesh, cax=cax)
             cb.set_label(units[scale], fontsize=9)
