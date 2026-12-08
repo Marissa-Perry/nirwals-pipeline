@@ -27,6 +27,7 @@ from astropy.stats import sigma_clip, mad_std
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as grid
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.collections import EllipseCollection
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 # Local application imports
@@ -1211,6 +1212,8 @@ def reduce_science(hdu, solutions, traces, fibres, work, log):
     # Slit position of each fibre
     mid_col = hdu[SCI].data.shape[1] / 2.
     work['slit_pos'] = np.array([get_fibre_centre(traces[fid], mid_col, work) for fid in fibres.keys()], dtype=float)
+    # IFU id of each fibre, same row order
+    work['ifu_id'] = np.array([traces[fid]['ifu_id'] for fid in fibres.keys()])
 
     # Fit and subtract continuum, using the sky exposure's own skyline mask for the science frame
     cf_image, cs_image = fit_and_subtract_continuum_for_image(hdu, 'sci', image, work, log, sky_bundle_mask, gpcnt_image)
@@ -2856,6 +2859,8 @@ def sky_subtraction_plots(work, sky, lines, cont, sci_cs_image, sci_cf_image, sk
     skyline_scaling_plots(work, sky, lines['scale_wave'], lines['scale_fiber'], lines['scaling'], lines['line_mask'],
                           sci_cs_image, sky_cs_image, lines['sky_scaled'], obj_bundle_mask)
     skyline_residuals_plot(work, sci_cs_image_skysub=sci_image, skyline_mask=lines['interline_image_mask'], obj_bundle_mask=obj_bundle_mask)
+    # Per-fibre sky scale on the IFU
+    per_fiber_scaling_plot(work, lines['scale_fiber'], obj_bundle_mask)
 
     # Sky-continuum correction
     if ratio is not None:
@@ -2968,7 +2973,7 @@ def sky_continuum_scaling_plot(work, raw_sci_sky_bundle, raw_sky_sky_bundle, med
     ax2.set_ylabel('counts / s', fontsize=14, labelpad=15)
     ax2.set_ylim(min(obj_fit_curve.min(), sky_fit_curve.min())-0.01, max(obj_fit_curve.max(), sky_fit_curve.max())+0.3)
     ax2.set_title('sky-bundle continuum fits', fontsize=15, pad=13)
-    ax2.text(0.98, 0.95, 'scale factor= {0:.3f}'.format(ratio[0]), transform=ax2.transAxes, ha='right', va='top',
+    ax2.text(0.98, 0.95, 'scale factor= {0:.2f}'.format(ratio[0]), transform=ax2.transAxes, ha='right', va='top',
              color='black', fontweight='bold', fontsize=14)
 
     subtracted_sci_cf = sci_cf_obj_mean - sky_cf_obj_mean_scaled
@@ -3051,6 +3056,49 @@ def sky_continuum_2d_plot(work, steps):
 
     stub = os.path.join(get_plot_dir(work, 'sky_subtraction'), work['file'])
     fig.savefig(stub + '_sky_continuum_subtraction_2D.png', dpi=180, format='png', bbox_inches='tight')
+    plt.close(fig)
+
+# ---------------------------------------------------------------------------- #
+def per_fiber_scaling_plot(work, scale_fiber, obj_bundle_mask):
+# ---------------------------------------------------------------------------- #
+    '''
+    Object-bundle IFU layout, each fibre coloured by its per-fibre sky scale (skylines and sky continuum).
+    '''
+    cmap = LinearSegmentedColormap.from_list('custom_pastel', ['#a1434d', '#ffffba'])
+    fiber_diam = 1.33   # on-sky fibre diameter [arcsec]
+
+    # On-sky fibre positions (IFU id, x, y); rows without a V-groove block have no fibre
+    layout = np.genfromtxt(os.path.join(work['config_dir'], 'nirwals', 'obj_bundle_layout.csv'), delimiter=',', skip_header=1, usecols=(1, 2, 6, 7))
+    layout = layout[np.isfinite(layout[:, 0])]
+    position = {int(ifu): (x, y) for _, ifu, x, y in layout}
+
+    # Object-bundle fibres with a position and a usable scale
+    ifu_ids = work['ifu_id'][obj_bundle_mask]
+    scale = scale_fiber[obj_bundle_mask]
+    use = np.array([int(i) in position for i in ifu_ids]) & np.isfinite(scale) & (scale >= 1e-2)
+    xy = np.array([position[int(i)] for i in ifu_ids[use]])
+    vmin, vmax = np.percentile(scale[use], [1, 99])
+
+    fig, ax = plt.subplots(figsize=(6, 8))
+    ec = EllipseCollection(widths=fiber_diam, heights=fiber_diam, angles=0, units='xy', offsets=xy,
+                           offset_transform=ax.transData, cmap=cmap, edgecolors='black', linewidths=0.5)
+    ec.set_array(scale[use])
+    ec.set_clim(vmin, vmax)
+    ax.add_collection(ec)
+    cax = make_axes_locatable(ax).append_axes('right', size='5%', pad=0.1)
+    cb = plt.colorbar(ec, cax=cax)
+    cb.set_label('scale factor', fontsize=14, labelpad=15)
+    cb.ax.tick_params(labelsize=12)
+    ax.set_aspect('equal')
+    ax.set_xlim(-11, 11)
+    ax.set_ylim(-16, 16)
+    ax.tick_params(axis='both', labelsize=12)
+    ax.set_xlabel('X [arcsec]', fontsize=15, labelpad=15)
+    ax.set_ylabel('Y [arcsec]', fontsize=15, labelpad=15)
+    ax.set_title('per-fiber sky scaling', fontsize=15, pad=13)
+
+    stub = os.path.join(get_plot_dir(work, 'sky_subtraction'), work['file'])
+    fig.savefig(stub + '_per_fiber_sky_scaling.png', dpi=180, format='png', bbox_inches='tight')
     plt.close(fig)
 
 # ---------------------------------------------------------------------------- #
