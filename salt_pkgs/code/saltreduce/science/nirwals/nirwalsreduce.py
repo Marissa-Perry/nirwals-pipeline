@@ -2897,17 +2897,17 @@ def sky_subtraction_plots(work, sky, lines, cont, sci_cs_image, sci_cf_image, sk
                                             (sky_cf_image, all_rows, 'sky model: spec-channel fit ({0})'.format(polyorder), 'flux')])]
     if ratio is not None:
         cont_scale_image = ratio[None, :] * cont['cont_scale'][:, None]
-        steps.append(('object-bundle: temporal & fiber illumination scaling', [(cont_scale_image, obj_bundle_mask, None, 'scale')]))
+        steps.append(('temporal & fiber illumination scaling', [(cont_scale_image, obj_bundle_mask, None, 'scale')]))
     elif sky == 'sky_bundle' and scale_sky_cont:
-        steps.append(('object-bundle: fiber illumination scaling', [(cont['cont_scale'][:, None] * np.ones((1, cols)), obj_bundle_mask,
+        steps.append(('fiber illumination scaling', [(cont['cont_scale'][:, None] * np.ones((1, cols)), obj_bundle_mask,
                                                                     'per-fiber skyline scale', 'scale')]))
     if sky == 'sky_frame':
-        steps.append(('object-bundle: scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'unscaled', 'flux')]
+        steps.append(('scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'unscaled', 'flux')]
                       + ([(sky_cf_image_scaled, obj_bundle_mask, 'scaled', 'flux')] if scale_sky_cont else [])))
     elif scale_sky_cont:
-        steps.append(('object-bundle: scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'sky model', 'flux'),
+        steps.append(('scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'sky model', 'flux'),
                                                               (sky_cf_image_scaled, obj_bundle_mask, 'sky model x skyline scale', 'flux')]))
-    steps.append(('object-bundle: continuum subtraction', [(sci_cf_image, obj_bundle_mask, 'before subtraction', 'flux'),
+    steps.append(('continuum subtraction', [(sci_cf_image, obj_bundle_mask, 'before subtraction', 'flux'),
                                                            (sci_cf_image - sky_cf_image_scaled, obj_bundle_mask, 'after subtraction', 'resid')]))
     sky_continuum_2d_plot(work, steps)
 
@@ -3008,9 +3008,7 @@ def sky_continuum_2d_plot(work, steps):
     valid = work['image_mask']
     units = {'flux': 'counts / s', 'resid': 'counts / s', 'scale': 'scale factor'}
 
-    n_fibre = valid.shape[0]
     x_edges = np.concatenate([[1.5 * wave[0] - 0.5 * wave[1]], 0.5 * (wave[1:] + wave[:-1]), [1.5 * wave[-1] - 0.5 * wave[-2]]])
-    y_edges = np.arange(n_fibre + 1) - 0.5   # one row per fibre #
 
     # Colour limits shared by all images of the same scale
     values = {}
@@ -3036,7 +3034,9 @@ def sky_continuum_2d_plot(work, steps):
         sub = gs[k].subgridspec(len(panels), 1, hspace=0.06)
         for j, (image, rows, label, scale) in enumerate(panels):
             ax = fig.add_subplot(sub[j], sharex=axes[0] if axes else None)
-            shown = np.where(valid & rows[:, None], image, np.nan)
+            # This panel's fibres only, one row each
+            shown = np.where(valid[rows], image[rows], np.nan)
+            y_edges = np.arange(shown.shape[0] + 1) - 0.5
             mesh = ax.pcolormesh(x_edges, y_edges, shown, cmap=cmap,
                                  vmin=limits[scale][0], vmax=limits[scale][1], rasterized=True)
             if label:
