@@ -2893,22 +2893,17 @@ def sky_subtraction_plots(work, sky, lines, cont, sci_cs_image, sci_cf_image, sk
     if sky != 'sky_frame':
         all_rows = np.ones(rows, dtype=bool)
         polyorder = 'polyorder: {0}'.format(work['sky_scaling']['slit_profile_order'])
-        steps = [('sky-bundle: continuum', [(sci_cf_image, sky_bundle_mask, 'science frame', 'flux'),
-                                            (sky_cf_image, all_rows, 'sky model: spec-channel fit ({0})'.format(polyorder), 'flux')])]
+        steps = [('sky-bundle: continuum', [(sci_cf_image, sky_bundle_mask, 'science frame', 'flux'), (sky_cf_image, all_rows, 'sky model: spec-channel fit ({0})'.format(polyorder), 'flux')])]
     if ratio is not None:
         cont_scale_image = ratio[None, :] * cont['cont_scale'][:, None]
-        steps.append(('temporal & fiber illumination scaling', [(cont_scale_image, obj_bundle_mask, None, 'scale')]))
+        steps.append(('(A)  scale factor', [(cont_scale_image, obj_bundle_mask, None, 'scale')]))
     elif sky == 'sky_bundle' and scale_sky_cont:
-        steps.append(('fiber illumination scaling', [(cont['cont_scale'][:, None] * np.ones((1, cols)), obj_bundle_mask,
-                                                                    'per-fiber skyline scale', 'scale')]))
+        steps.append(('(A)  fiber illumination scaling', [(cont['cont_scale'][:, None] * np.ones((1, cols)), obj_bundle_mask, 'per-fiber scale', 'scale')]))
     if sky == 'sky_frame':
-        steps.append(('scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'unscaled', 'flux')]
-                      + ([(sky_cf_image_scaled, obj_bundle_mask, 'scaled', 'flux')] if scale_sky_cont else [])))
+        steps.append(('(B)  scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'unscaled', 'flux')] + ([(sky_cf_image_scaled, obj_bundle_mask, 'scaled', 'flux')] if scale_sky_cont else [])))
     elif scale_sky_cont:
-        steps.append(('scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'sky model', 'flux'),
-                                                              (sky_cf_image_scaled, obj_bundle_mask, 'sky model x skyline scale', 'flux')]))
-    steps.append(('continuum subtraction', [(sci_cf_image, obj_bundle_mask, 'before subtraction', 'flux'),
-                                                           (sci_cf_image - sky_cf_image_scaled, obj_bundle_mask, 'after subtraction', 'resid')]))
+        steps.append(('(B)  scaled sky continuum', [(sky_cf_image, obj_bundle_mask, 'sky model', 'flux'), (sky_cf_image_scaled, obj_bundle_mask, 'sky model x skyline scale', 'flux')]))
+    steps.append(('(C)  continuum subtraction', [(sci_cf_image, obj_bundle_mask, 'before subtraction', 'flux'), (sci_cf_image - sky_cf_image_scaled, obj_bundle_mask, 'after subtraction', 'resid')]))
     sky_continuum_2d_plot(work, steps)
 
     # 1D diagnostic plots: 10 brightest object-bundle fibers, through each sky-subtraction stage
@@ -2959,17 +2954,17 @@ def sky_continuum_scaling_plot(work, raw_sci_sky_bundle, raw_sky_sky_bundle, med
         ax1.axvspan(s, e, color='grey', alpha=0.1, zorder=0, label='masked skyline regions' if i == 0 else None)
         ax2.axvspan(s, e, color='grey', alpha=0.1, zorder=0)
 
-    ax1.step(wave, med_sci, where='mid', color='#b890df', lw=1.3, label='science')
-    ax1.step(wave, med_sky, where='mid', color='#58c09f', lw=1.3, label='sky')
+    ax1.step(wave, med_sci, where='mid', color='#9a8c98', lw=1.3, label='science')
+    ax1.step(wave, med_sky, where='mid', color='#86aa8d', lw=1.3, label='sky')
     ax1.set_ylabel('counts / s', fontsize=14, labelpad=15)
     ax1.set_ylim(-1, np.nanpercentile(max(med_sci.max(), med_sky.max()), 99.9))
     ax1.legend(fontsize=10, loc='upper left', ncol=3)
     ax1.set_title('sky-bundle median spectra', fontsize=15, pad=13)
 
-    ax2.step(wave, med_sci, where='mid', color='#b890df', lw=0.6, alpha=0.4)
-    ax2.step(wave, med_sky, where='mid', color='#58c09f', lw=0.6, alpha=0.4)
-    ax2.plot(wave, obj_fit_curve, color='#b890df', lw=1.3)
-    ax2.plot(wave, sky_fit_curve, color='#58c09f', lw=1.3)
+    ax2.step(wave, med_sci, where='mid', color='#9a8c98', lw=0.6, alpha=0.4)
+    ax2.step(wave, med_sky, where='mid', color='#86aa8d', lw=0.6, alpha=0.4)
+    ax2.plot(wave, obj_fit_curve, color='#9a8c98', lw=1.3)
+    ax2.plot(wave, sky_fit_curve, color='#86aa8d', lw=1.3)
     ax2.axhline(0, color='grey', ls='dashed', lw=0.8)
     ax2.set_ylabel('counts / s', fontsize=14, labelpad=15)
     ax2.set_ylim(min(obj_fit_curve.min(), sky_fit_curve.min())-0.01, max(obj_fit_curve.max(), sky_fit_curve.max())+0.3)
@@ -3278,11 +3273,11 @@ def skyline_scaling_plots(work, scaling_image_masked, line_mask, sci_cs_image, s
     right_axes(axs[1], im1, label='scale factor')
 
     im2 = axs[2].imshow(sci_image_unscaled_sub, origin='lower', aspect='auto', extent=[0, n_chan, 0, n_fibre], vmin=r0, vmax=r1, cmap=custom_pastel)
-    axs[2].set_title(r'(C)  science $-$ unscaled sky', fontsize=16, pad=5)
+    axs[2].set_title(r'(C)  unscaled sky subtraction', fontsize=16, pad=5)
     right_axes(axs[2], im2, label='counts / s')
 
     im3 = axs[3].imshow(sci_image_scaled_sub, origin='lower', aspect='auto', extent=[0, n_chan, 0, n_fibre], vmin=r0, vmax=r1, cmap=custom_pastel)
-    axs[3].set_title(r'(D)  science $-$ scaled sky', fontsize=16, pad=5)
+    axs[3].set_title(r'(D)  scaled sky subtraction', fontsize=16, pad=5)
     axs[3].set_xlabel('spectral channel', fontsize=14, labelpad=12)
     # Side panel: skyline residual in noise units (chi) of each object-bundle fibre, 16-50-84th percentiles over its
     # skyline pixels
@@ -3348,10 +3343,10 @@ def skyline_wavelength_scaling_plot(work, sci_cs_image, sky_cs_image, sky_cs_sca
     for k, centre in enumerate(centres):
         ax = fig.add_subplot(zoom[k])
         win = np.abs(wave - centre) <= half_width
-        ax.axvspan(centre - half_width, centre + half_width, color='#fcfab7', alpha=0.4, lw=0, zorder=0)
-        ax.step(wave[win], med_sci[win], where='mid', color='#b890df', lw=3.0, alpha=0.85, zorder=1, label='science')
-        ax.step(wave[win], med_sky[win], where='mid', color='#58c09f', lw=1.0, ls='dashed', zorder=2, label='sky (unscaled)')
-        ax.step(wave[win], med_scaled[win], where='mid', color='#58c09f', lw=1.0, zorder=2, label='sky (scaled)')
+        ax.axvspan(centre - half_width, centre + half_width, color='#fcfab7', alpha=0.2, lw=0, zorder=0)
+        ax.step(wave[win], med_sci[win], where='mid', color='#9a8c98', lw=3.0, alpha=0.7, zorder=1, label='science')
+        ax.step(wave[win], med_sky[win], where='mid', color='#86aa8d', lw=1.0, ls='dashed', zorder=2, label='sky (unscaled)')
+        ax.step(wave[win], med_scaled[win], where='mid', color='#86aa8d', lw=1.0, zorder=2, label='sky (scaled)')
         ax.set_xlim(centre - half_width, centre + half_width)#faf5b4
         ax.xaxis.set_major_locator(plt.MaxNLocator(3))
         ax.tick_params(axis='x', labelsize=9)
