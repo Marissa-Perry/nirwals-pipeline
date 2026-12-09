@@ -271,7 +271,7 @@
             "d. read_noise_electrons: per-pixel read noise from up-the-ramp sampling, keyed by nearest EXPTIME",
             "e. gain_default: gain measured during image reduction",
             "f. n_sigma/n_iter: iterative residual sigma-clipping during optimal extraction",
-            "g. min_frac_use: minimum fraction of a fiber's profile that must be backed by good pixels per column -- columns below this are skipped (F=0), and rejection cannot push a column below it"
+            "g. min_frac_use: fraction of each column's good-pixel profile that outlier rejection must keep (optimal); boxcar: columns with fewer good pixels than this fraction of the mean are skipped (F=0). Columns without good pixels are always masked"
         ],
         "read_noise_electrons": {
             "30": 15.5, "60": 12.8, "90": 11.6, "120": 11.2, "167": 10.7, "600": 12.6

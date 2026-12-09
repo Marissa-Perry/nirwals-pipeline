@@ -503,7 +503,7 @@ def realign_fibre_identities(traces, work, log):
         log.message(msg, with_header=False)
     if n_invalidated:
         # Add message to log
-        msg = '   - WARNING: {0} fibre id(s) had their IDs claimed by another fibre id: IFU_ID set to a unique negative sentinel'.format(n_invalidated)
+        msg = '   - WARNING: {0} traced fibre(s) unidentified (slit position matched by another fibre): IFU_ID set to -1, -2, ...'.format(n_invalidated)
         log.message(msg, with_header=False)
 
     return
@@ -638,6 +638,8 @@ def plot_fibre_extraction(work, id, fibre_type, spectrum, gpm_per_col, variance=
     Bottom: good-pixel count per wavelength column.
     '''
     cols = np.arange(spectrum.shape[0])
+    # Masked columns (no good pixels) are left as gaps
+    spectrum = np.where(gpm_per_col > 0, spectrum, np.nan)
 
     fig, (axS, axC) = plt.subplots(2, 1, figsize=(10, 4), sharex=True, gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.0})
 
@@ -671,6 +673,10 @@ def plot_flat_fielding(work, id, fibre_type, wave, fibre_flat, flux_before, flux
     Middle: rectified flux before vs. after flat-fielding
     Bottom: good-pixel count
     '''
+    # Masked pixels (no good pixels) are left as gaps
+    masked = ~(gpm_per_col > 0)
+    flux_before, flux_after = np.where(masked, np.nan, flux_before), np.where(masked, np.nan, flux_after)
+
     fig, (axT, axR, axG) = plt.subplots(3, 1, figsize=(10, 6.5), sharex=True, gridspec_kw={'height_ratios': [3, 3, 1], 'hspace': 0.0})
 
     bundle = 'sky-bundle' if fibre_type == 'sky' else 'object-bundle'

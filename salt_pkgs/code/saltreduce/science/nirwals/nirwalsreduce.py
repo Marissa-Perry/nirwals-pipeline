@@ -3387,6 +3387,9 @@ def sky_subtraction_1d_diagnostic_plot(work, fiber_id, rank_label, wave, raw_flu
     '''
     Sky subtraction products for 10 brightest 1D-fiber spectra.
     '''
+    masked = ~(gpm_per_col > 0)
+    raw_flux, skyline_flux, final_flux = (np.where(masked, np.nan, f) for f in (raw_flux, skyline_flux, final_flux))
+
     fig, (ax1, ax2, ax3, ax4) = plt.subplots(4, 1, figsize=(10, 11), sharex=True,
                                               gridspec_kw={'height_ratios': [3, 3, 3, 1], 'hspace': 0.3})
 
@@ -4408,6 +4411,11 @@ def plot_continuum_fit(key, tag, id, xarr, yarr, ysig, cf, mask, work, log, gpcn
         ax.axvspan(s, e, color='grey', alpha=0.15, zorder=0, label='Masked' if i == 0 else None)
 
     cf_vals = cf(xarr)
+    # Masked pixels (no good pixels) are left as gaps
+    if gpcnt is not None:
+        masked = ~(np.asarray(gpcnt) > 0)
+        ysig = np.where(masked, np.nan, ysig)
+        yarr = np.where(masked, np.nan, yarr)
 
     # Update xy limits in plotting dictionary:
     # - xlim
