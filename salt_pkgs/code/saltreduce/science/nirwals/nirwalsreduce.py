@@ -95,6 +95,8 @@ DEC = 8
 KERN = [0, -1, -2, -3, -2, -1, 0, 1, 2, 3, 2, 1, 0]
 # Superflat smoothing spline: follows the lamp shape on >~200 A scales, so narrower response features (e.g. filter) are flat-fielded
 SUPERFLAT_LAM = 1e6
+# Skyline-residual chi axis range in the sky-subtraction diagnostic plots
+CHI_LIM = 2.
 
 # ---------------------------------------------------------------------------- #
 def reduce_data(obs_date, log_file, **kwargs):
@@ -2738,6 +2740,7 @@ def subtract_skylines(sci_cs_image, sky_cs_image, sci_var_image, sky_var_image, 
     terms['skyline residual'] = (np.zeros_like(sci_cs_image) + ((relchi2 - 1) * sky_noise)[None, :]).astype(np.float32)
 
     return {'subtracted': sci_image, 'sky_scaled': sky_cs_scaled, 'variance': sum(terms.values()),
+            'noise_variance': terms['sky noise'] + terms['line scales'],   # without the empirical residual term
             'scale_wave': scale_wave, 'scale_fiber': scale_fiber, 'scale_fiber_var': scale_fiber_var, 'scaling': scaling_image_masked,
             'line_mask': line_mask, 'interline_image_mask': interline_image_mask}
 
@@ -2856,9 +2859,12 @@ def sky_subtraction_plots(work, sky, lines, cont, sci_cs_image, sci_cf_image, sk
                                      sky_model['windows'], sky_bundle_mask)
 
     # Skyline correction terms and residuals
-    skyline_scaling_plots(work, sky, lines['scale_wave'], lines['scale_fiber'], lines['scaling'], lines['line_mask'],
-                          sci_cs_image, sky_cs_image, lines['sky_scaled'], obj_bundle_mask)
-    skyline_residuals_plot(work, sci_cs_image_skysub=sci_image, skyline_mask=lines['interline_image_mask'], obj_bundle_mask=obj_bundle_mask)
+    skyline_scaling_plots(work, lines['scaling'], lines['line_mask'],
+                          sci_cs_image, sky_cs_image, lines['sky_scaled'], obj_bundle_mask,
+                          sci_variance_image + lines['noise_variance'])
+    skyline_wavelength_scaling_plot(work, sci_cs_image, sky_cs_image, lines['sky_scaled'], lines['scale_wave'],
+                                    lines['line_mask'], obj_bundle_mask, sci_image, lines['interline_image_mask'],
+                                    sci_variance_image + lines['noise_variance'])
     # Per-fibre sky scale on the IFU
     per_fiber_scaling_plot(work, lines['scale_fiber'], obj_bundle_mask)
 
@@ -2882,11 +2888,10 @@ def sky_subtraction_plots(work, sky, lines, cont, sci_cs_image, sci_cf_image, sk
         sky_continuum_unscaled_plot(work, mean_sci, mean_sky, sci_cf_obj_mean, sky_cf_obj_mean)
 
     # 2D view of the sky-continuum steps: (title, [(image, rows, label, colour scale)])
-    all_rows = np.ones(rows, dtype=bool)
-    if sky == 'sky_frame':
-        steps = [('sky-bundle: continuum', [(sky_cf_image, sky_bundle_mask, 'sky frame', 'flux'),
-                                            (sci_cf_image, sky_bundle_mask, 'science frame', 'flux')])]
-    else:
+    # Sky-frame mode: the sky-bundle continua only set the single scale factor, so they are not shown
+    steps = []
+    if sky != 'sky_frame':
+        all_rows = np.ones(rows, dtype=bool)
         polyorder = 'polyorder: {0}'.format(work['sky_scaling']['slit_profile_order'])
         steps = [('sky-bundle: continuum', [(sci_cf_image, sky_bundle_mask, 'science frame', 'flux'),
                                             (sky_cf_image, all_rows, 'sky model: spec-channel fit ({0})'.format(polyorder), 'flux')])]
@@ -2954,27 +2959,23 @@ def sky_continuum_scaling_plot(work, raw_sci_sky_bundle, raw_sky_sky_bundle, med
         ax1.axvspan(s, e, color='grey', alpha=0.1, zorder=0, label='masked skyline regions' if i == 0 else None)
         ax2.axvspan(s, e, color='grey', alpha=0.1, zorder=0)
 
-    for i, row in enumerate(raw_sci_sky_bundle):
-        ax1.step(wave, row, where='mid', color='orange', lw=0.4, alpha=0.25, label='science fibre' if i == 0 else None)
-    for i, row in enumerate(raw_sky_sky_bundle):
-        ax1.step(wave, row, where='mid', color='tab:blue', lw=0.4, alpha=0.25, label='sky fibre' if i == 0 else None)
-    ax1.step(wave, med_sci, where='mid', color='darkorange', lw=1.3, label='science median')
-    ax1.step(wave, med_sky, where='mid', color='tab:blue', lw=1.3, label='sky median')
+    ax1.step(wave, med_sci, where='mid', color='#b890df', lw=1.3, label='science')
+    ax1.step(wave, med_sky, where='mid', color='#58c09f', lw=1.3, label='sky')
     ax1.set_ylabel('counts / s', fontsize=14, labelpad=15)
     ax1.set_ylim(-1, np.nanpercentile(max(med_sci.max(), med_sky.max()), 99.9))
-    ax1.legend(fontsize=10, loc='upper right', ncol=2)
-    ax1.set_title('sky-bundle fiber spectra', fontsize=15, pad=13)
+    ax1.legend(fontsize=10, loc='upper left', ncol=3)
+    ax1.set_title('sky-bundle median spectra', fontsize=15, pad=13)
 
-    ax2.step(wave, med_sci, where='mid', color='darkorange', lw=0.6, alpha=0.4)
-    ax2.step(wave, med_sky, where='mid', color='tab:blue', lw=0.6, alpha=0.4)
-    ax2.plot(wave, obj_fit_curve, color='darkorange', lw=1.3)
-    ax2.plot(wave, sky_fit_curve, color='tab:blue', lw=1.3)
+    ax2.step(wave, med_sci, where='mid', color='#b890df', lw=0.6, alpha=0.4)
+    ax2.step(wave, med_sky, where='mid', color='#58c09f', lw=0.6, alpha=0.4)
+    ax2.plot(wave, obj_fit_curve, color='#b890df', lw=1.3)
+    ax2.plot(wave, sky_fit_curve, color='#58c09f', lw=1.3)
     ax2.axhline(0, color='grey', ls='dashed', lw=0.8)
     ax2.set_ylabel('counts / s', fontsize=14, labelpad=15)
     ax2.set_ylim(min(obj_fit_curve.min(), sky_fit_curve.min())-0.01, max(obj_fit_curve.max(), sky_fit_curve.max())+0.3)
     ax2.set_title('sky-bundle continuum fits', fontsize=15, pad=13)
-    ax2.text(0.98, 0.95, 'scale factor= {0:.2f}'.format(ratio[0]), transform=ax2.transAxes, ha='right', va='top',
-             color='black', fontweight='bold', fontsize=14)
+    ax2.text(0.02, 0.95, 'scale factor= {0:.2f}'.format(ratio[0]), transform=ax2.transAxes, ha='left', va='top',
+             color='black', fontsize=14)
 
     subtracted_sci_cf = sci_cf_obj_mean - sky_cf_obj_mean_scaled
     ax4.axhline(0, color='grey', ls='dashed', lw=0.8)
@@ -2985,13 +2986,13 @@ def sky_continuum_scaling_plot(work, raw_sci_sky_bundle, raw_sky_sky_bundle, med
     ax4.set_ylabel('counts / s', fontsize=14, labelpad=15)
     ymin, ymax = ax4.get_ylim()
     ax4.set_ylim(ymin, ymax + 0.4 * (ymax - ymin))
-    ax4.legend(fontsize=10, loc='upper right', ncol=2)
+    ax4.legend(fontsize=10, loc='upper left', ncol=2)
     ax4.set_title('object-bundle sky-continuum subtraction (fiber mean)', fontsize=15, pad=13)
     ax4.set_xlabel(r'Wavelength [$\AA$]', fontsize=15, labelpad=15)
     ax4.set_xlim(wave[0], wave[-1])
 
     plot_dir = get_plot_dir(work, 'sky_subtraction')
-    png_file = '{0}_sky_continuum_subtraction.png'.format(work['file'])
+    png_file = '{0}_temporal_sky_continuum_scaling.png'.format(work['file'])
     filepath = os.path.join(plot_dir, png_file)
     plt.savefig(filepath, dpi=180, format='png', bbox_inches='tight')
     plt.close()
@@ -3055,7 +3056,7 @@ def sky_continuum_2d_plot(work, steps):
     fig.supylabel('fiber #', fontsize=15)
 
     stub = os.path.join(get_plot_dir(work, 'sky_subtraction'), work['file'])
-    fig.savefig(stub + '_sky_continuum_subtraction_2D.png', dpi=180, format='png', bbox_inches='tight')
+    fig.savefig(stub + '_sky_continuum_subtraction.png', dpi=180, format='png', bbox_inches='tight')
     plt.close(fig)
 
 # ---------------------------------------------------------------------------- #
@@ -3128,7 +3129,7 @@ def sky_continuum_unscaled_plot(work, mean_sci, mean_sky, sci_cf_mean, sky_cf_me
     ax2.set_xlim(wave[0], wave[-1])
 
     plot_dir = get_plot_dir(work, 'sky_subtraction')
-    png_file = '{0}_sky_continuum_subtraction.png'.format(work['file'])
+    png_file = '{0}_temporal_sky_continuum_scaling.png'.format(work['file'])
     filepath = os.path.join(plot_dir, png_file)
     plt.savefig(filepath, dpi=180, format='png', bbox_inches='tight')
     plt.close()
@@ -3214,20 +3215,15 @@ def skyline_slit_correction_plot(work, sci_cs_image, cs_flat, sky_model, scale_f
     plt.close(fig)
 
 # ---------------------------------------------------------------------------- #
-def skyline_scaling_plots(work, sky, scale_wave, scale_fiber, scaling_image_masked, line_mask, sci_cs_image, sky_cs_image, sky_cs_scaled, obj_bundle_mask):
+def skyline_scaling_plots(work, scaling_image_masked, line_mask, sci_cs_image, sky_cs_image, sky_cs_scaled, obj_bundle_mask,
+                          resid_variance):
 # ---------------------------------------------------------------------------- #
     from matplotlib.colors import LinearSegmentedColormap
     from mpl_toolkits.axes_grid1 import make_axes_locatable
 
     # Image dimensions and pixel-index axes
     n_fibre, n_chan = scaling_image_masked.shape
-    fibre_idx = np.arange(n_fibre)
-    chan_idx = np.arange(n_chan)
- 
-    # skyline pixel counts collapsed along each dimension (line_mask True on lines)
-    n_line_per_chan = line_mask.sum(axis=0)     # per spectral channel (max = n_fibre)
-    n_line_per_fibre = line_mask.sum(axis=1)    # per fibre            (max = n_chan)
- 
+
     # Output directory / filename stub (same pattern as the other plots)
     stub = os.path.join(get_plot_dir(work, 'sky_subtraction'), work['file'])
  
@@ -3237,61 +3233,25 @@ def skyline_scaling_plots(work, sky, scale_wave, scale_fiber, scaling_image_mask
     cmap_nan = custom_pastel.copy()
     cmap_nan.set_bad('white')
  
-    # Helper: give every panel its own colorbar axis so stacked panels keep an
-    # identical width (line panels get an invisible cax; image panels a real one)
-    def colorbar_axis(ax, mappable=None, label=None):
-        cax = make_axes_locatable(ax).append_axes('right', size='2.5%', pad=0.1)
+    # stacked panels keep an identical width
+    def right_axes(ax, mappable=None, label=None, side=False):
+        divider = make_axes_locatable(ax)
+        if side:
+            side_ax = divider.append_axes('right', size='14%', pad=0.0, sharey=ax)
+            divider.append_axes('right', size='2.5%', pad=0.1).axis('off')
+            return side_ax
+        cax = divider.append_axes('right', size='2.5%', pad=0.1)
+        divider.append_axes('right', size='14%', pad=0.0).axis('off')
         if mappable is None:
             cax.axis('off')
         else:
             cb = plt.colorbar(mappable, cax=cax)
             if label:
                 cb.set_label(label, fontsize=10)
-        return cax
+        return None
  
-    # Wavelength-dependent scale term, sky frame only
-    if sky == 'sky_frame':
-
-        # ------------------------------------------------------------------ #
-        # 1) wavelength-dependent scale term (scale_wave)
-        # ------------------------------------------------------------------ #
-        # only meaningful on channels that carry sky lines -> break the line elsewhere
-        scale_wave_plot = np.where(n_line_per_chan > 0, scale_wave, np.nan)
-
-        fig, axs = plt.subplots(2, 1, figsize=(10, 5), sharex=True, gridspec_kw={'hspace': 0, 'height_ratios': [3, 1]})
-
-        axs[0].scatter(chan_idx, scale_wave_plot, s=5, color='black')
-        axs[0].axhline(1.0, color='r', lw=0.8, ls='--')
-        axs[0].set_ylabel('scale factor', fontsize=12, labelpad=10)
-        axs[0].set_title('wavelength-dependent skyline scale', fontsize=15, pad=15)
-        axs[1].fill_between(chan_idx, 0, n_line_per_chan, step='mid', color='grey', alpha=0.3)
-        axs[1].set_ylabel('# of skyline\npixels', fontsize=11, labelpad=10)
-        axs[1].set_xlabel('spectral channel', fontsize=14, labelpad=10)
-        axs[1].set_xlim(0, n_chan)
-
-        fig.savefig(stub + '_skyline_scaling_wavelength.png', dpi=180, format='png', bbox_inches='tight')
-        plt.close(fig)
-
     # ------------------------------------------------------------------ #
-    # 2) fibre-dependent scale term (scale_fiber) -- object-bundle fibres only; also scales the sky continuum
-    # ------------------------------------------------------------------ #
-    obj_fibre_idx = fibre_idx[obj_bundle_mask]
-    scale_fiber_plot = np.where(n_line_per_fibre > 0, scale_fiber, np.nan)[obj_bundle_mask]
-
-    fig, ax = plt.subplots(figsize=(8, 4))
-
-    ax.plot(obj_fibre_idx, scale_fiber_plot, lw=1.2, color='k')
-    ax.axhline(1.0, color='r', lw=0.8, ls='--')
-    ax.set_ylabel('scale factor', fontsize=12, labelpad=10)
-    ax.set_title('fibre-dependent skyline scale', fontsize=14, pad=15)
-    ax.set_xlabel('fiber #', fontsize=12, labelpad=12)
-    ax.set_xlim(0, n_fibre - 1)
-
-    fig.savefig(stub + '_skyline_scaling_fiber.png', dpi=180, format='png', bbox_inches='tight')
-    plt.close(fig)
-
-    # ------------------------------------------------------------------ #
-    # 3) combined applied scale + before / after sky subtraction
+    # combined applied scale + before / after sky subtraction
     # ------------------------------------------------------------------ #
     # Shared flux limits (from the 'before' image) so before/after are comparable
     f0, f1 = np.nanpercentile(sky_cs_image, [2, 99])
@@ -3307,76 +3267,123 @@ def skyline_scaling_plots(work, sky, scale_wave, scale_fiber, scaling_image_mask
     both = np.concatenate([sci_image_unscaled_sub.ravel(), sci_image_scaled_sub.ravel()])
     r0, r1 = np.nanpercentile(both, [1, 90])
  
-    fig, axs = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
+    fig, axs = plt.subplots(4, 1, figsize=(12, 10.5), sharex=True)
 
     im0 = axs[0].imshow(sky_cs_image, origin='lower', aspect='auto', extent=[0, n_chan, 0, n_fibre], vmin=f0, vmax=f1, cmap=custom_pastel)
-    # axs[0].set_ylabel('fiber #', fontsize=11, labelpad=10)
     axs[0].set_title('(A)  continuum-subtracted sky', fontsize=16, pad=5)
-    colorbar_axis(axs[0], im0, label='counts / s')
+    right_axes(axs[0], im0, label='counts / s')
 
     im1 = axs[1].imshow(scaling_disp, origin='lower', aspect='auto', extent=[0, n_chan, 0, n_fibre], vmin=v0, vmax=v1, cmap=cmap_nan)
-    # axs[1].set_ylabel('fiber #', fontsize=11, labelpad=10)
     axs[1].set_title('(B)  scale factor', fontsize=16, pad=5)
-    colorbar_axis(axs[1], im1, label='scale factor')
+    right_axes(axs[1], im1, label='scale factor')
 
     im2 = axs[2].imshow(sci_image_unscaled_sub, origin='lower', aspect='auto', extent=[0, n_chan, 0, n_fibre], vmin=r0, vmax=r1, cmap=custom_pastel)
-    # axs[2].set_ylabel('fiber #', fontsize=11, labelpad=10)
     axs[2].set_title(r'(C)  science $-$ unscaled sky', fontsize=16, pad=5)
-    colorbar_axis(axs[2], im2, label='counts / s')
+    right_axes(axs[2], im2, label='counts / s')
 
     im3 = axs[3].imshow(sci_image_scaled_sub, origin='lower', aspect='auto', extent=[0, n_chan, 0, n_fibre], vmin=r0, vmax=r1, cmap=custom_pastel)
-    # axs[3].set_ylabel('fiber #', fontsize=11, labelpad=10)
     axs[3].set_title(r'(D)  science $-$ scaled sky', fontsize=16, pad=5)
     axs[3].set_xlabel('spectral channel', fontsize=14, labelpad=12)
-    colorbar_axis(axs[3], im3, label='counts / s')
+    # Side panel: skyline residual in noise units (chi) of each object-bundle fibre, 16-50-84th percentiles over its
+    # skyline pixels
+    side = right_axes(axs[3], side=True)
+    rows = np.flatnonzero(obj_bundle_mask)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        chi = np.where(np.isfinite(resid_variance) & (resid_variance > 0), sci_image_scaled_sub / np.sqrt(resid_variance), np.nan)
+    p16, p50, p84 = np.array([np.nanpercentile(chi[i, line_mask[i]], [16, 50, 84]) for i in rows]).T
+    side.fill_betweenx(rows + 0.5, p16, p84, color='grey', alpha=0.2, lw=0)
+    side.plot(p50, rows + 0.5, color='black', lw=0.8)
+    side.axvline(0, color='grey', ls='dashed', lw=0.8)
+    for x in (-1, 1):
+        side.axvline(x, color='grey', ls='dotted', lw=0.8)
+    # same chi range as the per-wavelength skyline scaling figure
+    side.set_xlim(-CHI_LIM, CHI_LIM)
+    side.set_xticks([-1, 0, 1])
+    side.tick_params(axis='x', labelsize=10)
+    side.tick_params(axis='y', left=False, labelleft=False)
+    side.set_xlabel(r'$\chi$', fontsize=14, labelpad=12)
 
     fig.supylabel('fiber #', fontsize=14, x=0.05, y=0.5)
  
     fig.savefig(stub + '_skyline_subtraction.png', dpi=180, format='png', bbox_inches='tight')
     plt.close(fig)
- 
-    return
-
-
-
-# ---------------------------------------------------------------------------- #
-def skyline_residuals_plot(work, sci_cs_image_skysub, skyline_mask, obj_bundle_mask):
-# ---------------------------------------------------------------------------- #
-    # residual flux in skyline regions of science image
-    sci_skyline_region_flux = sci_cs_image_skysub * skyline_mask
-
-    fibre_idx = np.arange(sci_skyline_region_flux.shape[0])[obj_bundle_mask]
-
-    mean_resid = np.zeros(fibre_idx.size, dtype=float)
-    median_resid = np.zeros(fibre_idx.size, dtype=float)
-
-    for j, i in enumerate(fibre_idx):
-        # sky sub intensity for i-th fiber
-        #       for all skyline spectral regions
-        vals = sci_skyline_region_flux[i, skyline_mask[i, :] > 0]
-
-        mean_resid[j] = np.mean(vals)
-        median_resid[j] = np.median(vals)
-
-    plt.figure(figsize=(8, 5))
-    plt.title('sky-subtracted skyline region of science image', fontsize=15, pad=15)
-    plt.plot(fibre_idx, mean_resid, color='black', alpha=0.3, label='mean')
-    plt.plot(fibre_idx, median_resid, color='red', alpha=0.7, label='median')
-    plt.axhline(0, color='grey', linestyle='--', alpha=0.4)
-    plt.ylim(-0.06, 0.06)
-    plt.xlabel('fiber #', fontsize=12, labelpad=15)
-    plt.ylabel('avg sky-subtracted pixel', fontsize=12, labelpad=15)
-    plt.legend(fontsize=12)
-    # Set png file
-    plot_dir = get_plot_dir(work, 'sky_subtraction')
-    png_file = '{0}_skyline_region_residuals.png'.format(work['file'])
-    # Add output directory path to png file
-    filepath = os.path.join(plot_dir, png_file)
-    # Save plot as png
-    plt.savefig(filepath, dpi=500, format='png', bbox_inches="tight")
-    plt.close()
 
     return
+
+# ---------------------------------------------------------------------------- #
+def skyline_wavelength_scaling_plot(work, sci_cs_image, sky_cs_image, sky_cs_scaled, scale_wave, line_mask, obj_bundle_mask,
+                                    sci_cs_image_skysub, skyline_mask, resid_variance):
+# ---------------------------------------------------------------------------- #
+    '''
+    Fibre-median skylines before and after the skyline scale, over the fibre-median science spectrum (zoomed on
+    strong skylines); the per-wavelength scale factor; and the skyline residual in noise units (chi) across fibres.
+    resid_variance: expected noise variance of the skyline-subtracted spectra (no empirical residual term).
+    '''
+    wave = work['we']
+    valid = work['image_mask'][obj_bundle_mask]
+    med = lambda image: np.nanmedian(np.where(valid, image[obj_bundle_mask], np.nan), axis=0)
+    med_sci, med_sky, med_scaled = med(sci_cs_image), med(sky_cs_image), med(sky_cs_scaled)
+    on_line = np.asarray(line_mask).any(axis=0)
+
+    # Skyline residual in noise units (chi) per fibre at skyline pixels; 16-50-84th percentiles across fibres
+    var = resid_variance[obj_bundle_mask]
+    on_skyline = valid & (skyline_mask[obj_bundle_mask] > 0) & np.isfinite(var) & (var > 0)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        chi = np.where(on_skyline, sci_cs_image_skysub[obj_bundle_mask] / np.sqrt(var), np.nan)
+    chi16, chi50, chi84 = np.nanpercentile(chi, [16, 50, 84], axis=0)
+
+    # Zoom windows: strongest skyline in each quarter of the band
+    n_zoom, half_width = 4, 12.
+    data = np.flatnonzero(np.isfinite(med_sky) & (med_sky != 0))
+    centres = [wave[seg[np.nanargmax(med_sky[seg])]] for seg in np.array_split(data, n_zoom)]
+
+    fig = plt.figure(figsize=(12, 8))
+    outer = fig.add_gridspec(2, 1, height_ratios=[2, 2], hspace=0.2, top=0.86)
+    zoom = outer[0].subgridspec(1, n_zoom, wspace=0.25)
+    lower = outer[1].subgridspec(2, 1, hspace=0)
+    ax2 = fig.add_subplot(lower[0])
+    ax3 = fig.add_subplot(lower[1], sharex=ax2)
+    fig.suptitle('per-wavelength skyline scaling', fontsize=18, y=0.96)
+
+    for k, centre in enumerate(centres):
+        ax = fig.add_subplot(zoom[k])
+        win = np.abs(wave - centre) <= half_width
+        ax.axvspan(centre - half_width, centre + half_width, color='#fcfab7', alpha=0.4, lw=0, zorder=0)
+        ax.step(wave[win], med_sci[win], where='mid', color='#b890df', lw=3.0, alpha=0.85, zorder=1, label='science')
+        ax.step(wave[win], med_sky[win], where='mid', color='#58c09f', lw=1.0, ls='dashed', zorder=2, label='sky (unscaled)')
+        ax.step(wave[win], med_scaled[win], where='mid', color='#58c09f', lw=1.0, zorder=2, label='sky (scaled)')
+        ax.set_xlim(centre - half_width, centre + half_width)#faf5b4
+        ax.xaxis.set_major_locator(plt.MaxNLocator(3))
+        ax.tick_params(axis='x', labelsize=9)
+        if k == 0:
+            ax.set_ylabel('counts / s', fontsize=14, labelpad=15)
+            # Legend in one row under the title, clear of the data
+            fig.legend(*ax.get_legend_handles_labels(), loc='upper center', bbox_to_anchor=(0.5, 0.925), ncol=3,
+                       fontsize=11, frameon=False)
+        for a in (ax2, ax3):
+            a.axvspan(centre - half_width, centre + half_width, color='#fcfab7', alpha=0.4, lw=0, zorder=0)
+
+    ax2.scatter(wave[on_line], scale_wave[on_line], s=5, color='black')
+    ax2.axhline(1.0, color='grey', ls='dashed', lw=0.8)
+    ax2.set_ylabel('scale factor', fontsize=12, labelpad=15)
+    plt.setp(ax2.get_xticklabels(), visible=False)
+
+    ax3.fill_between(wave, chi16, chi84, step='mid', color='grey', alpha=0.2, lw=0)
+    ax3.step(wave, chi50, where='mid', color='black', lw=0.8)
+    ax3.axhline(0, color='grey', ls='dashed', lw=0.8)
+    for y in (-1, 1):
+        ax3.axhline(y, color='grey', ls='dotted', lw=0.8)
+    # same chi range as the skyline subtraction side panel
+    ax3.set_ylim(-CHI_LIM, CHI_LIM)
+    ax3.set_yticks([-1, 0, 1])
+    ax3.set_ylabel(r'$\chi$', fontsize=14, labelpad=15)
+    ax3.set_xlabel(r'Wavelength [$\AA$]', fontsize=14, labelpad=10)
+    ax3.set_xlim(wave[0], wave[-1])
+
+    stub = os.path.join(get_plot_dir(work, 'sky_subtraction'), work['file'])
+    fig.savefig(stub + '_per_wav_skyline_scaling.png', dpi=180, format='png', bbox_inches='tight')
+    plt.close(fig)
+
 
 
 # ---------------------------------------------------------------------------- #
